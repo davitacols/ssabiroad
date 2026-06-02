@@ -114,8 +114,8 @@ async function ensureRecognitionExists(
   let imageHash: string | null = null;
 
   if (imageBuffer) {
-    const { uploadImageWithGoogleFallback } = await import('../../../lib/image-upload');
-    imageUrl = await uploadImageWithGoogleFallback(
+    const { uploadImageWithGoogleOnly } = await import('../../../lib/image-upload');
+    imageUrl = await uploadImageWithGoogleOnly(
       imageBuffer,
       recognitionId,
       'location-feedback/training',

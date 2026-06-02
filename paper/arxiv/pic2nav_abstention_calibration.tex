@@ -1,0 +1,607 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{times}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+
+\usetikzlibrary{arrows.meta,calc,fit,positioning,shapes.geometric}
+\pgfplotsset{compat=1.18}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+
+\definecolor{picblue}{HTML}{2563EB}
+\definecolor{picgreen}{HTML}{059669}
+\definecolor{picamber}{HTML}{D97706}
+\definecolor{picred}{HTML}{DC2626}
+\definecolor{picslate}{HTML}{334155}
+\definecolor{piclight}{HTML}{F8FAFC}
+
+\newcommand{\systemname}{Pic2Nav}
+\newcommand{\mlname}{NaviSense}
+\newcommand{\todoresult}{\textit{TBD}}
+
+\lstdefinestyle{sqlstyle}{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{picblue}\bfseries,
+  commentstyle=\color{picslate},
+  stringstyle=\color{picgreen},
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!15},
+  columns=fullflexible
+}
+
+\title{
+  When to Say ``I Don't Know'':\\
+  Calibration and Coverage Analysis of a Hybrid Photo Geolocation System
+}
+
+\author{
+  Pic2Nav Research Team\\
+  \texttt{research@pic2nav.example}\\
+  \vspace{0.25em}\\
+  Working technical report for arXiv submission
+}
+
+\date{May 21, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Hybrid photo geolocation systems combine direct metadata, optical character recognition, visual retrieval, and vision-language reasoning to infer where an image was captured. In production, however, the central reliability question is not only whether such systems can produce a location, but whether they know when not to answer. A wrong location can be worse than no location, while excessive abstention can hide useful evidence from users. This report studies abstention as a first-class behavior in \systemname, a deployed hybrid photo geolocation system built around EXIF/GPS extraction, OCR/address parsing, retrieval memory, geospatial priors, and route-side validation. We define a measurement framework for coverage, precision conditional on answering, calibration error, module-level rejection causes, false abstentions, and abstention utility. Preliminary held-out evaluations on 38 canonical records across 14 unique places show that retrieval-driven geolocation can produce strong median performance while remaining sensitive to small-sample shifts, backbone choice, and data promotion policy. A production snapshot of 399 recognitions and 63 verified feedback items further suggests that different evidence routes have sharply different reliability profiles. We argue that abstention should evolve from a binary null response into a graded uncertainty interface that separates exact answers, bounded guesses, evidence summaries, recoverable uncertainty, and hard no-clue cases.
+\end{abstract}
+
+\section{Introduction}
+
+Photo geolocation is often presented as a recognition problem: given an image, return the place where it was captured. In a deployed system, the problem is more delicate. Many images contain precise metadata. Some contain visible addresses, storefront signs, phone numbers, or landmarks. Others contain weak scene cues, ambiguous architecture, visually similar businesses, low-resolution text, or no useful geographic signal at all. A production geolocation system must therefore make two decisions: what location to return, and whether it should return any location at all.
+
+\systemname{} is built around this second decision. The system combines deterministic evidence, learned retrieval, and broader visual reasoning. EXIF and client GPS signals are treated as direct evidence when valid. OCR and address parsing can resolve visible text. \mlname{} retrieval compares the image against a growing memory of verified places. Vision-language and external-provider paths contribute when direct evidence is partial or messy. A route-side validation layer then accepts, rejects, or downgrades candidate locations.
+
+This architecture creates a trust problem that cannot be summarized by top-line accuracy alone. A system with high answer precision but very low coverage may be too cautious to be useful. A system with high coverage but poor calibration may appear helpful while leaking false locations. A system that abstains often may be behaving responsibly, or it may be missing photos that a human could locate. The difference matters for user trust, dataset growth, and future no-clue extensions.
+
+This report makes three contributions:
+\begin{enumerate}[leftmargin=1.35em]
+  \item It defines abstention metrics for hybrid photo geolocation: hard coverage, soft coverage, precision conditional on answering, calibration error, false abstention rate, and abstention utility.
+  \item It maps those metrics onto \systemname's actual evidence routes: GPS, OCR, retrieval, VLM reasoning, and validation rejection.
+  \item It uses existing held-out and production snapshots to establish a preliminary empirical baseline, while identifying the logging and labeling work required for a publication-grade abstention study.
+\end{enumerate}
+
+The key claim is simple: \systemname{} should not only be measured by how often it finds a place. It should be measured by whether its uncertainty is honest.
+
+\section{Related Work}
+
+Image geolocation has a long history in computer vision. IM2GPS framed single-image geolocation as retrieval over a large collection of geotagged Internet photos and represented location as a distribution over the Earth's surface \cite{hays2008im2gps}. PlaNet later recast photo geolocation as classification over multi-scale geographic cells trained from millions of geotagged images \cite{weyand2016planet}. More recent work has explored transformer and vision-language approaches to geolocation in the wild, reflecting the field's shift from handcrafted global image descriptors toward learned geographic representations.
+
+\systemname{} is also related to contrastive vision-language models. CLIP showed that image-text contrastive pretraining can produce transferable visual representations usable through natural-language prompts \cite{radford2021clip}. StreetCLIP adapts this general recipe to open-domain image geolocalization by grounding CLIP-style representations in geographic captions and street-level imagery \cite{haas2023streetclip}. The \mlname{} experiments in this report compare a production CLIP baseline against a StreetCLIP service, but the paper's central question is not only which backbone performs better; it is whether the resulting system knows when to abstain.
+
+The abstention problem connects to selective prediction and classification with a reject option. Classical reject-option work studies the trade-off between recognition error and refusing uncertain cases \cite{chow1970reject}. Selective classification for deep networks formalizes the risk-coverage curve and gives methods for constructing classifiers that answer only on a selected subset of inputs \cite{geifman2017selective}. SelectiveNet further integrates rejection into the model architecture \cite{geifman2019selectivenet}. Our setting differs because \systemname{} is a hybrid pipeline rather than a single classifier, but the same risk-coverage logic applies at the route level.
+
+Finally, the report builds on neural-network calibration research. Modern neural networks can be accurate while poorly calibrated, and post-hoc methods such as temperature scaling can reduce calibration error \cite{guo2017calibration}. We use this insight to argue that raw GPS, OCR, retrieval, and VLM confidences should not be treated as a shared probability scale without empirical calibration.
+
+\section{System Overview}
+
+\systemname{} is a hybrid photo geolocation system. It does not rely on a single end-to-end model. Instead, it routes an input image through several evidence channels, each with different coverage and reliability characteristics. Figure~\ref{fig:pipeline} summarizes the production decision path.
+
+\begin{figure*}[t]
+  \centering
+  \resizebox{\textwidth}{!}{%
+  \begin{tikzpicture}[
+    font=\small,
+    node distance=0.85cm and 1.0cm,
+    box/.style={draw=black!25, rounded corners=3pt, fill=piclight, very thick, align=center, minimum height=1.0cm, text width=2.9cm},
+    evidence/.style={box, fill=blue!5, draw=picblue!35},
+    score/.style={box, fill=green!5, draw=picgreen!35},
+    gate/.style={draw=picamber!45, fill=orange!8, diamond, aspect=2.4, align=center, inner sep=1.5pt, very thick, text width=2.4cm},
+    outbox/.style={box, fill=gray!5, draw=black!35},
+    arrow/.style={-{Latex[length=2.2mm]}, thick, draw=black!60}
+  ]
+    \node[box, fill=white] (input) {Input\\image};
+
+    \node[evidence, right=1.3cm of input, yshift=2.55cm] (gps) {EXIF / client GPS\\$c_{\mathrm{gps}}$};
+    \node[evidence, right=1.3cm of input, yshift=0.85cm] (ocr) {OCR and visible text\\$c_{\mathrm{ocr}}$};
+    \node[evidence, right=1.3cm of input, yshift=-0.85cm] (ret) {Visual retrieval\\$c_{\mathrm{ret}}$};
+    \node[evidence, right=1.3cm of input, yshift=-2.55cm] (vlm) {VLM / scene reasoning\\$c_{\mathrm{vlm}}$};
+
+    \node[score, right=1.3cm of ocr, yshift=0.85cm] (normalize) {Score normalization\\and evidence packing};
+    \node[gate, right=1.25cm of normalize] (fusion) {Fusion and\\routing layer};
+    \node[gate, right=1.25cm of fusion] (validation) {Validation\\gates};
+
+    \node[outbox, right=1.25cm of validation, yshift=1.05cm] (answer) {Answer\\location + calibrated confidence};
+    \node[outbox, right=1.25cm of validation, yshift=-1.05cm] (abstain) {Abstain\\null or weak fallback + tag};
+
+    \draw[arrow] (input) -- (gps);
+    \draw[arrow] (input) -- (ocr);
+    \draw[arrow] (input) -- (ret);
+    \draw[arrow] (input) -- (vlm);
+
+    \draw[arrow] (gps.east) -- ++(0.45,0) |- (normalize.west);
+    \draw[arrow] (ocr.east) -- (normalize.west);
+    \draw[arrow] (ret.east) -- ++(0.45,0) |- (normalize.west);
+    \draw[arrow] (vlm.east) -- ++(0.45,0) |- (normalize.west);
+
+    \draw[arrow] (normalize) -- (fusion);
+    \draw[arrow] (fusion) -- (validation);
+    \draw[arrow] (validation) -- (answer);
+    \draw[arrow] (validation) -- (abstain);
+
+    \node[draw=black!12, rounded corners=4pt, fit=(gps)(ocr)(ret)(vlm), inner xsep=0.28cm, inner ysep=0.22cm, label={[font=\small\bfseries, text=picslate]above:Evidence modules}] {};
+  \end{tikzpicture}
+  }
+  \caption{Hybrid \systemname{} inference pipeline. Module confidences are not assumed to be calibrated on the same scale; the fusion and validation layers therefore require decision-level calibration rather than a direct pass-through of raw scores.}
+  \label{fig:pipeline}
+\end{figure*}
+
+The current production route follows an evidence hierarchy. Direct GPS evidence is preferred when present and valid. Readable addresses or business clues can override weaker geospatial priors. Retrieval paths are used when the image resembles a known or learned place. Broader model reasoning can help identify landmarks, businesses, or regional hints, but it is routed through validation rather than accepted blindly.
+
+This route design has two consequences for calibration. First, confidence scores do not all come from the same statistical source. GPS confidence, OCR confidence, retrieval similarity, and VLM confidence are not naturally comparable. Second, abstention can occur at multiple points. A module can fail to produce evidence, a candidate can score below threshold, two modules can disagree, or the final route can reject a candidate that looks structurally invalid. This makes \systemname{} closer to a selective decision system than a conventional closed-set classifier \cite{geifman2017selective}.
+
+The system therefore requires a decision-level analysis rather than a model-only analysis. The relevant unit is not only ``image embedding predicts coordinates.'' The relevant unit is: given all available evidence and validation rules, did the system answer, abstain, or return a weak fallback?
+
+\section{Abstention Definitions}
+
+We distinguish three output states.
+
+\begin{table}[h]
+\centering
+\caption{Output states used in the abstention analysis.}
+\label{tab:states}
+\begin{tabular}{p{0.21\linewidth}p{0.39\linewidth}p{0.31\linewidth}}
+\toprule
+State & Definition & User meaning \\
+\midrule
+Hard answer & A specific location is returned with normal confidence semantics & The system believes the location is actionable \\
+Soft abstention & A location or coarse hint is returned with weak confidence, fallback status, or warning & The system has a guess, but not a fully trusted answer \\
+Hard abstention & No location is returned & The system does not have enough evidence \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This distinction is important because production systems often avoid literal null outputs. \systemname{} may return a fallback from device GPS, a generic low-confidence location, or an explanatory error. Treating all non-null responses as equal would inflate coverage and hide uncertainty from the analysis. Treating all weak responses as abstentions would ignore that some are useful. We therefore separate hard coverage from soft coverage.
+
+Figure~\ref{fig:decision-flow} shows the decision states as a route-level abstention graph.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    font=\small,
+    node distance=0.55cm,
+    proc/.style={draw=black!25, rounded corners=3pt, fill=piclight, very thick, align=center, text width=3.15cm, minimum height=0.85cm},
+    dec/.style={draw=picamber!45, fill=orange!8, diamond, aspect=2.2, very thick, align=center, inner sep=1.2pt, text width=2.35cm},
+    good/.style={proc, fill=green!6, draw=picgreen!40},
+    weak/.style={proc, fill=orange!8, draw=picamber!45},
+    bad/.style={proc, fill=red!5, draw=picred!35},
+    arrow/.style={-{Latex[length=2mm]}, thick, draw=black!60}
+  ]
+    \node[proc] (cand) {Candidate evidence\\from modules};
+    \node[dec, below=of cand] (usable) {Any usable\\candidate?};
+    \node[bad, below left=0.85cm and 0.3cm of usable] (hardabs) {Hard abstention\\reason tag};
+    \node[dec, below right=0.85cm and 0.3cm of usable] (conf) {Confidence and\\validation pass?};
+    \node[good, below left=0.85cm and 0.15cm of conf] (answer) {Hard answer\\location + confidence};
+    \node[weak, below right=0.85cm and 0.15cm of conf] (soft) {Soft abstention\\weak fallback or hint};
+
+    \draw[arrow] (cand) -- (usable);
+    \draw[arrow] (usable) -- node[left, font=\scriptsize]{no} (hardabs);
+    \draw[arrow] (usable) -- node[right, font=\scriptsize]{yes} (conf);
+    \draw[arrow] (conf) -- node[left, font=\scriptsize]{yes} (answer);
+    \draw[arrow] (conf) -- node[right, font=\scriptsize]{partial} (soft);
+  \end{tikzpicture}
+  \caption{Route-level output states. The paper separates hard answers, soft abstentions, and hard abstentions so weak fallback behavior does not inflate coverage or hide uncertainty.}
+  \label{fig:decision-flow}
+\end{figure}
+
+We also define a controlled vocabulary for abstention and rejection causes.
+
+\begin{table}[h]
+\centering
+\caption{Controlled abstention and rejection tags.}
+\label{tab:tags}
+\begin{tabular}{p{0.34\linewidth}p{0.58\linewidth}}
+\toprule
+Trigger tag & Definition \\
+\midrule
+\texttt{no\_gps} & No usable EXIF/client GPS signal was available \\
+\texttt{ocr\_no\_parse} & OCR did not produce a usable address, business, or landmark candidate \\
+\texttt{ocr\_low\_confidence} & OCR produced a candidate below acceptance threshold \\
+\texttt{retrieval\_low\_score} & Retrieval produced candidates below score gate \\
+\texttt{retrieval\_low\_margin} & Top retrieval candidate was not sufficiently separated from alternatives \\
+\texttt{module\_disagreement} & Evidence routes pointed to incompatible places \\
+\texttt{validation\_rejected} & A candidate was rejected by route-side validation \\
+\texttt{fallback\_unavailable} & No direct, retrieval, VLM, or device fallback path was usable \\
+\texttt{answered\_low\_}\\\texttt{confidence\_fallback} & The system returned a weak fallback rather than a fully trusted result \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+These tags turn abstention from a vague product outcome into an analyzable decision boundary.
+
+\section{Methodology}
+
+\subsection{Evaluation Units}
+
+Each evaluated image should be flattened into a single decision row. The row should include the input identifier, evidence availability, module confidences, final method, final confidence, answer state, trigger tags, rejected candidates, and ground truth if available.
+
+\begin{table}[h]
+\centering
+\caption{Minimum fields for decision-level abstention evaluation.}
+\label{tab:schema}
+\begin{tabular}{p{0.23\linewidth}p{0.66\linewidth}}
+\toprule
+Field group & Required fields \\
+\midrule
+Identity & \texttt{input\_id}, \texttt{image\_source}, \texttt{evaluated\_at} \\
+Output & \texttt{answered}, \texttt{hard\_abstained}, \texttt{soft\_abstained}, \texttt{final\_method}, \texttt{final\_confidence} \\
+Location & \texttt{final\_lat}, \texttt{final\_lng}, \texttt{ground\_truth\_lat}, \texttt{ground\_truth\_lng}, \texttt{ground\_truth\_quality} \\
+Evidence & \texttt{gps\_available}, \texttt{ocr\_available}, \texttt{retrieval\_available}, \texttt{vlm\_available} \\
+Confidence & \texttt{c\_gps}, \texttt{c\_ocr}, \texttt{c\_ret}, \texttt{c\_vlm} \\
+Abstention & \texttt{trigger\_tags}, \texttt{rejected\_candidates} \\
+Context & \texttt{geography\_bucket}, \texttt{scene\_type}, \texttt{image\_quality} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Rows without reliable ground truth can still support descriptive coverage and trigger analysis. They should not be used for accuracy, calibration, false abstention, or abstention utility claims.
+
+\subsection{Ground Truth}
+
+The evaluation should stratify ground truth quality. Gold labels are manually verified exact or near-exact locations. Silver labels are user-confirmed or high-confidence source-derived labels. Bronze labels are weak or inferred labels and should be used only descriptively. Unknown labels support coverage analysis but not accuracy or calibration.
+
+The critical question for this report is whether \systemname{} has a representative labeled sample. If it does, the paper can make evaluative claims. If it does not, the paper should be framed as a production analysis and calibration protocol, with preliminary evidence from existing held-out sets.
+
+\subsection{Metrics}
+
+Coverage measures whether the system returns a location:
+\begin{align}
+\mathrm{coverage} &= \frac{\mathrm{answered}}{\mathrm{total\ inputs}},\\
+\mathrm{hard\ abstention\ rate} &= \frac{\mathrm{hard\ abstained}}{\mathrm{total\ inputs}},\\
+\mathrm{soft\ abstention\ rate} &= \frac{\mathrm{soft\ abstained}}{\mathrm{total\ inputs}}.
+\end{align}
+
+Precision conditional on answering measures whether returned locations are correct:
+\begin{equation}
+\mathrm{precision@answer}_R =
+\frac{\mathrm{answered\ and\ correct\ within}\ R}{\mathrm{answered\ with\ ground\ truth}}.
+\end{equation}
+
+Because geolocation correctness is graded, we report correctness at 1 km, 10 km, 25 km, and 50 km. Calibration compares confidence against empirical correctness. For each confidence bin, we compute the mean confidence and the observed answer accuracy, following standard calibration analysis for neural classifiers \cite{guo2017calibration}. Expected calibration error is:
+\begin{equation}
+\mathrm{ECE} =
+\sum_b \frac{n_b}{N}\left|\mathrm{acc}_b - \mathrm{conf}_b\right|,
+\end{equation}
+where $n_b$ is the number of samples in bin $b$, $N$ is the total number of answered samples with ground truth, $\mathrm{acc}_b$ is empirical accuracy, and $\mathrm{conf}_b$ is mean confidence.
+
+Abstention utility estimates whether abstention prevented errors:
+\begin{equation}
+\mathrm{abstention\ utility} =
+\frac{\mathrm{abstained\ rows\ that\ would\ have\ been\ wrong}}{\mathrm{abstained\ rows\ with\ ground\ truth}}.
+\end{equation}
+This requires rejected candidate logging. Without it, we can count abstentions and false abstentions, but cannot fully estimate the counterfactual value of abstaining.
+
+\section{Data Sources}
+
+This draft uses existing \systemname{}/\mlname{} evaluation artifacts as preliminary evidence. The abstention-specific evaluation table has not yet been exported, so the results below should be read as a foundation rather than the final study.
+
+\subsection{Production Snapshot}
+
+The production snapshot from April 1, 2026 contains 399 stored recognitions, 71 total feedback items, 63 verified feedback items, 38 \mlname{} training records, and 99 vectors in the deployed baseline index. Feedback-bearing method results show that route-level reliability differs strongly by method.
+
+\begin{table}[h]
+\centering
+\caption{Feedback-bearing production observations from April 1, 2026. These are not a balanced benchmark, but they show method-level reliability differences.}
+\label{tab:production}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+Method & Feedback & Correct & Incorrect & Positive rate & Mean conf. \\
+\midrule
+\texttt{claude-address-search} & 38 & 35 & 3 & 92.11\% & 0.9000 \\
+\texttt{navisense-ml} & 12 & 7 & 5 & 58.33\% & 1.0012 \\
+\texttt{piexifjs-gps} & 8 & 8 & 0 & 100.00\% & 0.9800 \\
+\texttt{claude-immediate-uk} & 4 & 4 & 0 & 100.00\% & 0.8500 \\
+\texttt{navisense-location-claude-name} & 3 & 3 & 0 & 100.00\% & 0.9726 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+These values reveal an important calibration concern: high mean confidence does not necessarily imply high empirical correctness across methods. In particular, the \texttt{navisense-ml} feedback slice reports a mean recognition confidence slightly above 1.0 while only 58.33\% of feedback-bearing cases were marked correct. That suggests either confidence normalization drift, method-level overconfidence, selection bias in feedback, or some combination of the three.
+
+\subsection{Held-Out Backbone Comparisons}
+
+The held-out comparison artifacts evaluate baseline CLIP and StreetCLIP services using deterministic, place-grouped splits over a small canonical corpus. The April 1, 2026 comparison used 38 records, 14 unique places, 26 training samples, and 12 validation samples. The April 4, 2026 comparison used the same number of records and unique places, with 27 training samples and 11 validation samples.
+
+\begin{table*}[t]
+\centering
+\caption{Preliminary held-out comparison snapshots. The sample sizes are small, so these results are treated as engineering evidence rather than final publication claims.}
+\label{tab:heldout}
+\small
+\begin{tabular}{llrrrrr}
+\toprule
+Date & Service path & Avg km & Median km & Within 1 km & Within 10 km & Avg conf. \\
+\midrule
+Apr. 1 & Baseline direct & 1374.29 & 973.85 & 0.00\% & 0.00\% & -- \\
+Apr. 1 & Baseline \mlname{} V3 & 36.14 & 14.41 & 0.00\% & 25.00\% & 0.6986 \\
+Apr. 1 & StreetCLIP direct & 1190.10 & 1233.04 & 0.00\% & 0.00\% & -- \\
+Apr. 1 & StreetCLIP \mlname{} V3 & 5.96 & 5.92 & 0.00\% & 100.00\% & 0.7225 \\
+\midrule
+Apr. 4 & Baseline direct & 921.21 & 7.69 & 0.00\% & 54.55\% & 0.9053 \\
+Apr. 4 & Baseline \mlname{} V3 & 917.09 & 1.83 & 0.00\% & 81.82\% & 0.6657 \\
+Apr. 4 & StreetCLIP direct & 927.52 & 17.30 & 0.00\% & 0.00\% & 0.8765 \\
+Apr. 4 & StreetCLIP \mlname{} V3 & 924.42 & 1.19 & 18.18\% & 81.82\% & 0.7161 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The April 1 run favored StreetCLIP strongly on the retrieval-driven V3 path. The April 4 run showed similar within-10km rates between baseline and StreetCLIP V3, with StreetCLIP having a slightly better median but a similar outlier tail. This instability is exactly why abstention and calibration need to be measured over a larger, more representative sample.
+
+\subsection{Public Data Import Lesson}
+
+On April 4, 2026, a Nigeria-first public-data import successfully expanded the baseline vector database from 100 to 104 vectors. Four approved, image-backed records were imported from a reviewed manifest, with upgraded city-level labels such as Abuja, Nigeria and Lagos, Nigeria.
+
+The import improved data plumbing but destabilized held-out metrics. Before the import, baseline \mlname{} V3 had average error 734.49 km, median error 5.75 km, within-10km rate 57.14\%, and within-50km rate 85.71\% over 14 validation samples. After the import, average error rose to 1883.81 km, median error improved to 1.36 km, within-10km rate rose to 60.00\%, and within-50km rate fell to 73.33\% over 15 validation samples.
+
+This mixed result is important. It shows that adding a tiny number of reviewed public examples can improve some local metrics while worsening outlier behavior. For abstention calibration, the lesson is that data promotion policy is part of the uncertainty system. A model memory update can change not only accuracy but also confidence, coverage, and the shape of failure.
+
+\section{Preliminary Findings}
+
+\subsection{Direct Evidence Is Sparse but High Value}
+
+The production feedback snapshot shows that GPS-derived routes can be highly reliable when present. \texttt{piexifjs-gps} had 8 correct results out of 8 feedback-bearing cases. This does not prove global GPS accuracy, but it supports the route hierarchy: direct metadata should remain a preferred evidence source when valid. The limitation is coverage. Many user images lack usable EXIF GPS, and some GPS metadata may represent device or upload context rather than capture context. A calibrated system should therefore distinguish \texttt{gps\_available}, \texttt{gps\_valid}, and \texttt{gps\_trusted}.
+
+\subsection{Route-Level Confidence Is Not Yet a Unified Probability}
+
+The production feedback table shows method-level confidence mismatch. \texttt{navisense-ml} has lower feedback precision than several other methods despite very high mean confidence. The likely cause is that confidence values are produced by different subsystems and are not normalized onto a shared probability scale. This argues for separate raw module scores, route confidence after method-specific scaling, and calibrated confidence representing empirical correctness within a chosen radius.
+
+\subsection{Retrieval-Driven Geolocation Can Be Strong but Volatile}
+
+The held-out results show that \mlname{} V3 can outperform direct geolocation heads in median error and within-radius accuracy. On April 1, StreetCLIP \mlname{} V3 achieved 100\% within 10 km on 12 validation samples. On April 4, both baseline and StreetCLIP V3 achieved 81.82\% within 10 km on 11 validation samples, while average error remained near 900 km due to outliers.
+
+This combination is common in geolocation: a system may often be locally correct while occasionally making continent-scale errors. Abstention should target exactly those high-error tails. A model that improves median error but leaves large outliers unchecked still needs calibrated rejection.
+
+\subsection{Small Data Changes Can Move Calibration}
+
+The Nigeria import result shows why confidence cannot be treated as static. Adding four reviewed vectors changed held-out performance enough to alter interpretation. The system needs calibration monitoring after training imports, backbone changes, routing changes, and threshold changes.
+
+\section{Full Abstention Evaluation Design}
+
+The final study should be run on two strata: a controlled held-out set of 200 to 500 images for clean calibration and threshold sweeps, and a production log sample of at least 1,000 events for real-world coverage, module mix, and trigger frequencies. The controlled set should be balanced by geography, method, and scene type. The production sample should preserve natural user distribution but include a manually labeled audit subset.
+
+Figure~\ref{fig:evaluation-workflow} shows the evaluation workflow needed to produce the final abstention results.
+
+\begin{figure*}[t]
+  \centering
+  \resizebox{\textwidth}{!}{%
+  \begin{tikzpicture}[
+    font=\small,
+    node distance=0.95cm,
+    stepbox/.style={draw=black!25, rounded corners=3pt, fill=piclight, very thick, align=center, text width=2.75cm, minimum height=0.95cm},
+    metric/.style={stepbox, fill=green!5, draw=picgreen!35},
+    plot/.style={stepbox, fill=blue!5, draw=picblue!35},
+    arrow/.style={-{Latex[length=2.2mm]}, thick, draw=black!60}
+  ]
+    \node[stepbox] (logs) {Production logs\\+ held-out images};
+    \node[stepbox, right=of logs] (flatten) {Decision-row\\export};
+    \node[stepbox, right=of flatten] (labels) {Ground-truth\\audit};
+    \node[metric, right=of labels] (metrics) {Coverage, precision,\\ECE, utility};
+    \node[plot, right=of metrics] (plots) {Calibration and\\threshold plots};
+
+    \node[stepbox, below=0.75cm of flatten] (tags) {Trigger tags\\+ rejected candidates};
+    \node[stepbox, below=0.75cm of labels] (strata) {Geography, scene,\\method strata};
+
+    \draw[arrow] (logs) -- (flatten);
+    \draw[arrow] (flatten) -- (labels);
+    \draw[arrow] (labels) -- (metrics);
+    \draw[arrow] (metrics) -- (plots);
+    \draw[arrow] (tags) -- (flatten);
+    \draw[arrow] (strata) -- (labels);
+  \end{tikzpicture}
+  }
+  \caption{Evaluation workflow for the final abstention study. Existing artifacts support preliminary analysis, but rejected candidates and trigger tags are required for abstention utility and decision-boundary claims.}
+  \label{fig:evaluation-workflow}
+\end{figure*}
+
+\subsection{Calibration Plot}
+
+The calibration plot should bin answered rows by final confidence and compare mean confidence with empirical accuracy. Separate plots should be produced for 1 km, 10 km, and 25 km correctness. Points on the diagonal indicate calibrated confidence, points below the diagonal indicate overconfidence, and points above the diagonal indicate underconfidence. Empty bins or bins with fewer than 20 rows should be marked as low support.
+
+\subsection{Coverage-Precision Curve}
+
+A threshold sweep should answer the practical product question: what confidence threshold gives the best trade-off between answering often and answering correctly? For each threshold, the system should report coverage, precision at 1 km and 10 km, and false abstention rate. This curve should become the main decision tool for choosing \systemname's production abstention threshold.
+
+\subsection{Module Contribution Table}
+
+The final study should report which modules drive answers and which modules drive abstentions.
+
+\begin{table}[h]
+\centering
+\caption{Module-level contribution table to be populated after the structured export.}
+\label{tab:module-tbd}
+\begin{tabular}{lrrrr}
+\toprule
+Module & Answer & Abstain & Precision & False abst. \\
+\midrule
+GPS / EXIF & \todoresult & \todoresult & \todoresult & \todoresult \\
+OCR / visible text & \todoresult & \todoresult & \todoresult & \todoresult \\
+Retrieval / \mlname{} V3 & \todoresult & \todoresult & \todoresult & \todoresult \\
+VLM / scene reasoning & \todoresult & \todoresult & \todoresult & \todoresult \\
+Validation layer & \todoresult & \todoresult & \todoresult & \todoresult \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This table is likely to be more actionable than a single overall accuracy number. It can show whether OCR failures are causing missed opportunities, whether retrieval is overconfident, or whether validation is correctly filtering low-quality candidates.
+
+\section{Discussion}
+
+\subsection{The Abstention Trade-Off}
+
+The central product trade-off is coverage versus trust. Lower thresholds increase the chance that users receive a location, but they also increase the risk of false answers. Higher thresholds protect precision, but they can suppress useful evidence and frustrate users whose photos are locatable.
+
+The right operating point depends on use case. A casual exploration tool can expose weak guesses if uncertainty is clear. A safety, compliance, or logistics workflow should abstain more aggressively. A research interface can show the evidence path and confidence distribution instead of collapsing everything into a single coordinate.
+
+For \systemname, the best user experience is likely not one global threshold. A GPS-backed exact result, an OCR-backed address, a retrieval-backed storefront match, and a VLM-backed regional guess should not share identical confidence semantics. The system needs method-aware calibration.
+
+\subsection{From Binary Abstention to Graded Uncertainty}
+
+Current abstention is too blunt if it only returns location or no location. A more useful output space is shown in Figure~\ref{fig:uncertainty-modes}.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+    font=\small,
+    mode/.style={draw=black!20, rounded corners=3pt, fill=piclight, very thick, align=center, minimum height=0.78cm, text width=2.85cm},
+    arrow/.style={-{Latex[length=2mm]}, thick, draw=black!55}
+  ]
+    \node[mode, fill=green!6, draw=picgreen!35] (exact) {Exact answer\\coordinate};
+    \node[mode, below=0.28cm of exact, fill=blue!5, draw=picblue!35] (bounded) {Bounded guess\\region or radius};
+    \node[mode, below=0.28cm of bounded] (summary) {Evidence summary\\clues only};
+    \node[mode, below=0.28cm of summary, fill=orange!8, draw=picamber!45] (ask) {Ask for more\\recoverable};
+    \node[mode, below=0.28cm of ask, fill=red!5, draw=picred!35] (hard) {Hard abstain\\no clue};
+    \draw[arrow] ([xshift=-1.95cm]hard.west) -- node[left, rotate=90, font=\scriptsize]{increasing confidence} ([xshift=-1.95cm]exact.west);
+  \end{tikzpicture}
+  \caption{Proposed graded uncertainty interface. Weak evidence should not be forced into exact coordinates; it can support bounded guesses, evidence summaries, or recoverable uncertainty prompts.}
+  \label{fig:uncertainty-modes}
+\end{figure}
+
+This graded interface would let \systemname{} be helpful without overclaiming. It also gives users a path to improve results: upload a clearer image, enable GPS, crop signage, or provide feedback.
+
+\subsection{Implications for Weak-Signal Ensembles}
+
+Weak signals are valuable, but dangerous when forced into exact coordinates. Scene priors, language hints, climate cues, architectural style, phone number prefixes, and low-confidence retrieval neighbors should contribute to a probability distribution, not automatically to a point estimate.
+
+The abstention framework provides a place for these signals. A weak-signal ensemble can raise confidence from hard abstention to bounded guess, or from bounded guess to exact answer, but only if calibration shows that the resulting confidence corresponds to actual correctness.
+
+\subsection{Limitations}
+
+This draft has several limitations. First, the abstention-specific export has not yet been produced. Existing artifacts report confidence, error, route methods, and feedback outcomes, but do not fully log rejected candidates or normalized abstention trigger tags. Second, current held-out samples are small. The 38-record, 14-place corpus is useful for engineering discipline, but it is not enough for strong publication claims. Third, production feedback is selection-biased. Users are more likely to provide feedback on surprising, useful, or wrong results than on a uniformly random sample. Fourth, confidence scores are currently mixed across evidence routes, so raw confidence is not guaranteed to be comparable between modules. Finally, geographic coverage is likely uneven, and calibration may differ sharply by country, city, scene type, and data availability.
+
+These limitations are not reasons to avoid publication. They are reasons to state the paper's contribution carefully: a production-grounded abstention framework, preliminary evidence, and a concrete path to larger evaluation.
+
+\section{Conclusion}
+
+\systemname's reliability depends on more than recognition accuracy. The system must know when to answer, when to downgrade confidence, and when to say ``I don't know.'' Existing production and held-out snapshots already show why this matters: method-level reliability differs sharply, retrieval-driven paths can perform well while retaining large outlier errors, and small data updates can change evaluation behavior.
+
+This report reframes abstention as a measurable part of geolocation. Coverage, precision conditional on answering, calibration error, false abstention rate, and abstention utility should be reported together. The next step is to export a structured decision table with module confidences, rejected candidates, trigger tags, and reliable ground truth. Once that table exists, \systemname{} can move from anecdotal confidence gates to calibrated uncertainty.
+
+The broader lesson is that a trustworthy geolocation system should not always know the answer. It should know what kind of answer it has.
+
+\appendix
+
+\section{Analysis Queries}
+
+\begin{lstlisting}[style=sqlstyle, language=SQL, caption={Coverage query.}]
+SELECT
+  COUNT(*) AS total_inputs,
+  SUM(CASE WHEN answered THEN 1 ELSE 0 END) AS answered_inputs,
+  AVG(CASE WHEN answered THEN 1.0 ELSE 0.0 END) AS coverage_rate
+FROM evaluation_rows;
+\end{lstlisting}
+
+\begin{lstlisting}[style=sqlstyle, language=SQL, caption={Precision at answer query.}]
+SELECT
+  AVG(CASE WHEN correct_10km THEN 1.0 ELSE 0.0 END) AS precision_at_answer_10km
+FROM evaluation_rows
+WHERE answered = TRUE
+  AND ground_truth_quality IN ('gold', 'silver');
+\end{lstlisting}
+
+\begin{lstlisting}[style=sqlstyle, language=SQL, caption={Calibration-bin query.}]
+SELECT
+  FLOOR(final_confidence * 10) / 10.0 AS confidence_bin,
+  COUNT(*) AS n,
+  AVG(final_confidence) AS mean_confidence,
+  AVG(CASE WHEN correct_10km THEN 1.0 ELSE 0.0 END) AS empirical_accuracy_10km,
+  AVG(final_confidence)
+    - AVG(CASE WHEN correct_10km THEN 1.0 ELSE 0.0 END) AS calibration_gap
+FROM evaluation_rows
+WHERE answered = TRUE
+  AND ground_truth_quality IN ('gold', 'silver')
+GROUP BY 1
+ORDER BY 1;
+\end{lstlisting}
+
+\section{Immediate Engineering Tasks}
+
+\begin{table}[h]
+\centering
+\caption{Engineering tasks required to turn this draft into a complete evaluative report.}
+\label{tab:engineering}
+\begin{tabular}{p{0.42\linewidth}p{0.48\linewidth}}
+\toprule
+Task & Reason \\
+\midrule
+Add \texttt{decision\_outcome} to recognition logs & Separates hard answer, soft abstention, and hard abstention \\
+Persist \texttt{trigger\_tags} & Enables decision-boundary analysis \\
+Persist rejected candidates & Enables abstention utility analysis \\
+Store raw and normalized confidences & Prevents mixed confidence scales \\
+Export labeled evaluation JSONL & Enables calibration and threshold sweeps \\
+Label 200 to 500 representative rows & Upgrades the report from descriptive to evaluative \\
+Add anonymized example gallery & Makes failure modes concrete and credible \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{thebibliography}{9}
+
+\bibitem{hays2008im2gps}
+J. Hays and A. A. Efros.
+\newblock IM2GPS: Estimating geographic information from a single image.
+\newblock In \emph{Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2008.
+
+\bibitem{weyand2016planet}
+T. Weyand, I. Kostrikov, and J. Philbin.
+\newblock PlaNet: Photo geolocation with convolutional neural networks.
+\newblock In \emph{European Conference on Computer Vision (ECCV)}, pages 37--55, 2016.
+
+\bibitem{radford2021clip}
+A. Radford, J. W. Kim, C. Hallacy, A. Ramesh, G. Goh, S. Agarwal, G. Sastry,
+A. Askell, P. Mishkin, J. Clark, G. Krueger, and I. Sutskever.
+\newblock Learning transferable visual models from natural language supervision.
+\newblock In \emph{Proceedings of the International Conference on Machine Learning (ICML)}, 2021.
+
+\bibitem{haas2023streetclip}
+L. Haas, S. Alberti, and M. Skreta.
+\newblock Learning generalized zero-shot learners for open-domain image geolocalization.
+\newblock \emph{arXiv preprint arXiv:2302.00275}, 2023.
+
+\bibitem{chow1970reject}
+C. K. Chow.
+\newblock On optimum recognition error and reject tradeoff.
+\newblock \emph{IEEE Transactions on Information Theory}, 16(1):41--46, 1970.
+
+\bibitem{geifman2017selective}
+Y. Geifman and R. El-Yaniv.
+\newblock Selective classification for deep neural networks.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2017.
+
+\bibitem{geifman2019selectivenet}
+Y. Geifman and R. El-Yaniv.
+\newblock SelectiveNet: A deep neural network with an integrated reject option.
+\newblock In \emph{Proceedings of the International Conference on Machine Learning (ICML)}, 2019.
+
+\bibitem{guo2017calibration}
+C. Guo, G. Pleiss, Y. Sun, and K. Q. Weinberger.
+\newblock On calibration of modern neural networks.
+\newblock In \emph{Proceedings of the International Conference on Machine Learning (ICML)}, 2017.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,5 +1,14 @@
 import { PrismaClient } from '@prisma/client';
 
+function getDatabaseUrl(): string | undefined {
+  return (
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_URL_NON_POOLING
+  );
+}
+
 class DatabaseConnection {
   private static instance: PrismaClient;
   
@@ -9,7 +18,7 @@ class DatabaseConnection {
         log: ['query', 'info', 'warn', 'error'],
         datasources: {
           db: {
-            url: process.env.DATABASE_URL || process.env.POSTGRES_PRISMA_URL
+            url: getDatabaseUrl()
           }
         }
       });

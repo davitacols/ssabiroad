@@ -1,12 +1,16 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 type ToastType = "default" | "success" | "error" | "warning" | "info";
 
 interface ToastProps {
-  message: string;
+  // Custom API ({ message, type }) and the shadcn API ({ title, description,
+  // variant }) are both used across the app, so this accepts either shape.
+  message?: string;
+  title?: ReactNode;
   type?: ToastType;
+  variant?: "default" | "destructive";
   duration?: number;
-  description?: string;
+  description?: ReactNode;
   action?: {
     label: string;
     onClick: () => void;

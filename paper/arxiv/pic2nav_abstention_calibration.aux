@@ -1,0 +1,78 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{1}{section.1}\protected@file@percent }
+\citation{hays2008im2gps}
+\citation{weyand2016planet}
+\citation{radford2021clip}
+\citation{haas2023streetclip}
+\citation{chow1970reject}
+\citation{geifman2017selective}
+\citation{geifman2019selectivenet}
+\citation{guo2017calibration}
+\@writefile{toc}{\contentsline {section}{\numberline {2}Related Work}{2}{section.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3}System Overview}{2}{section.3}\protected@file@percent }
+\citation{geifman2017selective}
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Hybrid Pic2Nav{} inference pipeline. Module confidences are not assumed to be calibrated on the same scale; the fusion and validation layers therefore require decision-level calibration rather than a direct pass-through of raw scores.}}{3}{figure.caption.1}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{fig:pipeline}{{1}{3}{Hybrid \systemname {} inference pipeline. Module confidences are not assumed to be calibrated on the same scale; the fusion and validation layers therefore require decision-level calibration rather than a direct pass-through of raw scores}{figure.caption.1}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {4}Abstention Definitions}{3}{section.4}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces Output states used in the abstention analysis.}}{3}{table.caption.2}\protected@file@percent }
+\newlabel{tab:states}{{1}{3}{Output states used in the abstention analysis}{table.caption.2}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces Route-level output states. The paper separates hard answers, soft abstentions, and hard abstentions so weak fallback behavior does not inflate coverage or hide uncertainty.}}{4}{figure.caption.3}\protected@file@percent }
+\newlabel{fig:decision-flow}{{2}{4}{Route-level output states. The paper separates hard answers, soft abstentions, and hard abstentions so weak fallback behavior does not inflate coverage or hide uncertainty}{figure.caption.3}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Controlled abstention and rejection tags.}}{4}{table.caption.4}\protected@file@percent }
+\newlabel{tab:tags}{{2}{4}{Controlled abstention and rejection tags}{table.caption.4}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {5}Methodology}{4}{section.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.1}Evaluation Units}{4}{subsection.5.1}\protected@file@percent }
+\citation{guo2017calibration}
+\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Minimum fields for decision-level abstention evaluation.}}{5}{table.caption.5}\protected@file@percent }
+\newlabel{tab:schema}{{3}{5}{Minimum fields for decision-level abstention evaluation}{table.caption.5}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.2}Ground Truth}{5}{subsection.5.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.3}Metrics}{5}{subsection.5.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6}Data Sources}{6}{section.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Production Snapshot}{6}{subsection.6.1}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {4}{\ignorespaces Feedback-bearing production observations from April 1, 2026. These are not a balanced benchmark, but they show method-level reliability differences.}}{6}{table.caption.6}\protected@file@percent }
+\newlabel{tab:production}{{4}{6}{Feedback-bearing production observations from April 1, 2026. These are not a balanced benchmark, but they show method-level reliability differences}{table.caption.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Held-Out Backbone Comparisons}{6}{subsection.6.2}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {5}{\ignorespaces Preliminary held-out comparison snapshots. The sample sizes are small, so these results are treated as engineering evidence rather than final publication claims.}}{7}{table.caption.7}\protected@file@percent }
+\newlabel{tab:heldout}{{5}{7}{Preliminary held-out comparison snapshots. The sample sizes are small, so these results are treated as engineering evidence rather than final publication claims}{table.caption.7}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}Public Data Import Lesson}{7}{subsection.6.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {7}Preliminary Findings}{7}{section.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.1}Direct Evidence Is Sparse but High Value}{7}{subsection.7.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.2}Route-Level Confidence Is Not Yet a Unified Probability}{7}{subsection.7.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces Evaluation workflow for the final abstention study. Existing artifacts support preliminary analysis, but rejected candidates and trigger tags are required for abstention utility and decision-boundary claims.}}{8}{figure.caption.8}\protected@file@percent }
+\newlabel{fig:evaluation-workflow}{{3}{8}{Evaluation workflow for the final abstention study. Existing artifacts support preliminary analysis, but rejected candidates and trigger tags are required for abstention utility and decision-boundary claims}{figure.caption.8}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.3}Retrieval-Driven Geolocation Can Be Strong but Volatile}{8}{subsection.7.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.4}Small Data Changes Can Move Calibration}{8}{subsection.7.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8}Full Abstention Evaluation Design}{8}{section.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {8.1}Calibration Plot}{8}{subsection.8.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {8.2}Coverage-Precision Curve}{8}{subsection.8.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {8.3}Module Contribution Table}{9}{subsection.8.3}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {6}{\ignorespaces Module-level contribution table to be populated after the structured export.}}{9}{table.caption.9}\protected@file@percent }
+\newlabel{tab:module-tbd}{{6}{9}{Module-level contribution table to be populated after the structured export}{table.caption.9}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {9}Discussion}{9}{section.9}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.1}The Abstention Trade-Off}{9}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.2}From Binary Abstention to Graded Uncertainty}{9}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.3}Implications for Weak-Signal Ensembles}{9}{subsection.9.3}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces Proposed graded uncertainty interface. Weak evidence should not be forced into exact coordinates; it can support bounded guesses, evidence summaries, or recoverable uncertainty prompts.}}{10}{figure.caption.10}\protected@file@percent }
+\newlabel{fig:uncertainty-modes}{{4}{10}{Proposed graded uncertainty interface. Weak evidence should not be forced into exact coordinates; it can support bounded guesses, evidence summaries, or recoverable uncertainty prompts}{figure.caption.10}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.4}Limitations}{10}{subsection.9.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {10}Conclusion}{10}{section.10}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {A}Analysis Queries}{10}{appendix.A}\protected@file@percent }
+\bibcite{hays2008im2gps}{1}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}{\ignorespaces Coverage query.}}{11}{lstlisting.1}\protected@file@percent }
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {2}{\ignorespaces Precision at answer query.}}{11}{lstlisting.2}\protected@file@percent }
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {3}{\ignorespaces Calibration-bin query.}}{11}{lstlisting.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {B}Immediate Engineering Tasks}{11}{appendix.B}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {7}{\ignorespaces Engineering tasks required to turn this draft into a complete evaluative report.}}{11}{table.caption.11}\protected@file@percent }
+\newlabel{tab:engineering}{{7}{11}{Engineering tasks required to turn this draft into a complete evaluative report}{table.caption.11}{}}
+\bibcite{weyand2016planet}{2}
+\bibcite{radford2021clip}{3}
+\bibcite{haas2023streetclip}{4}
+\bibcite{chow1970reject}{5}
+\bibcite{geifman2017selective}{6}
+\bibcite{geifman2019selectivenet}{7}
+\bibcite{guo2017calibration}{8}
+\gdef \@abspage@last{12}

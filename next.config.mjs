@@ -30,11 +30,6 @@ const nextConfig = {
     // Server-side environment variables can be added here if needed
     // These will be available at build time and runtime on the server
   },
-  // Ensure public environment variables are properly exposed
-  publicRuntimeConfig: {
-    // Will be available on both server and client
-    NODE_ENV: process.env.NODE_ENV,
-  },
   images: {
     unoptimized: true,
     domains: ['maps.googleapis.com', 'localhost'],
@@ -51,19 +46,11 @@ const nextConfig = {
     webpackBuildWorker: true,
     parallelServerBuildTraces: true,
     parallelServerCompiles: true,
-  },
-  serverExternalPackages: ['@google-cloud/vision'],
-  experimental: {
     serverActions: {
       bodySizeLimit: '50mb',
     },
   },
-  api: {
-    responseLimit: false,
-    bodyParser: {
-      sizeLimit: '10mb',
-    },
-  },
+  serverExternalPackages: ['@google-cloud/vision'],
 }
 
 mergeConfig(nextConfig, userConfig)

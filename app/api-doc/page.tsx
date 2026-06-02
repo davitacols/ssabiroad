@@ -135,7 +135,7 @@ export default function ApiDocPage() {
       <main>
         <section className="mx-auto max-w-7xl px-4 pb-16 pt-14 sm:px-6 sm:pb-20 sm:pt-20">
           <div className="grid gap-10 lg:grid-cols-[1.05fr_0.95fr]">
-            <div className="rounded-[2rem] border border-slate-900/8 bg-white p-6 shadow-[0_12px_40px_rgba(15,23,42,0.04)] sm:p-8">
+            <div className="rounded-[2rem] border border-slate-900/8 bg-white p-6  sm:p-8">
               <p className="text-xs uppercase tracking-[0.32em]" style={{ color: "#334155" }}>
                 API reference
               </p>
@@ -171,7 +171,7 @@ export default function ApiDocPage() {
               </div>
             </div>
 
-            <div className="rounded-[2rem] border border-slate-900/8 bg-white p-6 shadow-[0_12px_40px_rgba(15,23,42,0.04)] sm:p-8">
+            <div className="rounded-[2rem] border border-slate-900/8 bg-white p-6  sm:p-8">
               <p className="text-[11px] uppercase tracking-[0.28em]" style={{ color: "#334155" }}>
                 Request summary
               </p>

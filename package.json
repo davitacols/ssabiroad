@@ -9,7 +9,9 @@
     "lint": "next lint",
     "postinstall": "prisma generate && npm rebuild sharp",
     "vercel-build": "prisma generate && next build",
-    "build:fast": "SKIP_TYPE_CHECK=true next build"
+    "build:fast": "SKIP_TYPE_CHECK=true next build",
+    "db:migrate:local": "powershell -ExecutionPolicy Bypass -File scripts/prisma-migrate-deploy-local.ps1",
+    "prisma:local": "powershell -ExecutionPolicy Bypass -File scripts/prisma-local.ps1"
   },
   "prisma": {
     "schema": "prisma/schema.prisma"
@@ -114,7 +116,7 @@
     "zustand": "^4.3.8"
   },
   "devDependencies": {
-    "@types/cookie": "^1.0.0",
+    "@types/cookie": "^0.6.0",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
@@ -122,7 +124,7 @@
     "eslint": "^8",
     "eslint-config-next": "14.2.16",
     "postcss": "^8",
-    "prisma": "^6.5.0",
+    "prisma": "^6.11.1",
     "shadcn-ui": "^0.9.4",
     "tailwindcss": "^3.4.1",
     "typescript": "^5"

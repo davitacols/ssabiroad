@@ -5,6 +5,7 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 model Bookmark {
@@ -172,9 +173,43 @@ model location_recognitions {
   userId            String?
   createdAt         DateTime           @default(now())
   location_feedback location_feedback?
+  recognitionDecision RecognitionDecision?
 
   @@index([imageHash])
   @@index([method])
+}
+
+model RecognitionDecision {
+  id                   String    @id @default(cuid())
+  recognitionId        String?   @unique
+  inputHash            String?
+  userId               String?
+  imageSource          String    @default("production")
+  decisionOutcome      String
+  answered             Boolean   @default(false)
+  hardAbstained        Boolean   @default(false)
+  softAbstained        Boolean   @default(false)
+  finalMethod          String?
+  finalConfidence      Float?
+  normalizedConfidence Float?
+  finalLat             Float?
+  finalLng             Float?
+  triggerTags          Json?
+  rejectedCandidates   Json?
+  moduleConfidences    Json?
+  evidenceAvailability Json?
+  routeMetadata        Json?
+  createdAt            DateTime  @default(now())
+
+  location_recognitions location_recognitions? @relation(fields: [recognitionId], references: [id], onDelete: SetNull)
+
+  @@index([decisionOutcome])
+  @@index([answered])
+  @@index([hardAbstained])
+  @@index([softAbstained])
+  @@index([finalMethod])
+  @@index([createdAt])
+  @@index([inputHash])
 }
 
 model region_optimizations {

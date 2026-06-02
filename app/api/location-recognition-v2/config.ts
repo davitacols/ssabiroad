@@ -27,7 +27,7 @@ export const AI_CONFIG = {
   
   // Claude AI settings (optimized)
   claude: {
-    model: 'claude-3-haiku-20240307',
+    model: process.env.ANTHROPIC_LOCATION_MODEL || 'claude-haiku-4-5',
     maxTokens: 200,
     timeout: 90000 // 90 seconds
   },
@@ -36,6 +36,13 @@ export const AI_CONFIG = {
   places: {
     timeout: 8000, // 8 seconds
     fields: 'name,formatted_address,geometry,place_id'
+  },
+
+  // NaviSense ML retrieval service
+  navisense: {
+    timeout: 30000, // 30 seconds
+    acceptThreshold: 0.85, // minimum confidence to accept a NaviSense result
+    verifyExactMatch: process.env.NAVISENSE_VERIFY_EXACT_MATCH !== 'false', // cross-check exact matches against the storefront sign
   },
   
   // Confidence thresholds for different recognition methods

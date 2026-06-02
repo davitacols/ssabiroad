@@ -1,8 +1,12 @@
 import './globals.css'
-import { League_Spartan } from 'next/font/google'
+import { Space_Grotesk, Inter, JetBrains_Mono } from 'next/font/google'
 import { Providers } from './providers'
 
-const leagueSpartan = League_Spartan({ subsets: ['latin'] })
+// Pinecone-style technical type: Space Grotesk (geometric display) for headings,
+// Inter for body, JetBrains Mono for codes and labels. All variable fonts.
+const inter = Inter({ subsets: ['latin'], variable: '--font-sans', display: 'swap' })
+const spaceGrotesk = Space_Grotesk({ subsets: ['latin'], variable: '--font-display', display: 'swap' })
+const jetbrainsMono = JetBrains_Mono({ subsets: ['latin'], variable: '--font-mono', display: 'swap' })
 
 export const metadata = {
   metadataBase: new URL('https://pic2nav.com'),
@@ -114,7 +118,7 @@ export default function RootLayout({
         }} />
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5" />
       </head>
-      <body className={`${leagueSpartan.className} overflow-x-hidden`} suppressHydrationWarning={true}>
+      <body className={`${inter.variable} ${spaceGrotesk.variable} ${jetbrainsMono.variable} font-sans overflow-x-hidden`} suppressHydrationWarning={true}>
         <Providers>{children}</Providers>
       </body>
     </html>

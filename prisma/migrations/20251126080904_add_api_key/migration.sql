@@ -54,52 +54,52 @@
 
 */
 -- DropForeignKey
-ALTER TABLE "Building" DROP CONSTRAINT "Building_userId_fkey";
+ALTER TABLE IF EXISTS "Building" DROP CONSTRAINT IF EXISTS "Building_userId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "BuildingImage" DROP CONSTRAINT "BuildingImage_buildingId_fkey";
+ALTER TABLE IF EXISTS "BuildingImage" DROP CONSTRAINT IF EXISTS "BuildingImage_buildingId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "BuildingSimilarity" DROP CONSTRAINT "BuildingSimilarity_buildingId_fkey";
+ALTER TABLE IF EXISTS "BuildingSimilarity" DROP CONSTRAINT IF EXISTS "BuildingSimilarity_buildingId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "BuildingSimilarity" DROP CONSTRAINT "BuildingSimilarity_similarToId_fkey";
+ALTER TABLE IF EXISTS "BuildingSimilarity" DROP CONSTRAINT IF EXISTS "BuildingSimilarity_similarToId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "Detection" DROP CONSTRAINT "Detection_buildingId_fkey";
+ALTER TABLE IF EXISTS "Detection" DROP CONSTRAINT IF EXISTS "Detection_buildingId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "Detection" DROP CONSTRAINT "Detection_userId_fkey";
+ALTER TABLE IF EXISTS "Detection" DROP CONSTRAINT IF EXISTS "Detection_userId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "Location" DROP CONSTRAINT "Location_jobId_fkey";
+ALTER TABLE IF EXISTS "Location" DROP CONSTRAINT IF EXISTS "Location_jobId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "Location" DROP CONSTRAINT "Location_userId_fkey";
+ALTER TABLE IF EXISTS "Location" DROP CONSTRAINT IF EXISTS "Location_userId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "PhotoTag" DROP CONSTRAINT "PhotoTag_photoId_fkey";
+ALTER TABLE IF EXISTS "PhotoTag" DROP CONSTRAINT IF EXISTS "PhotoTag_photoId_fkey";
 
 -- DropForeignKey
-ALTER TABLE "SavedLocation" DROP CONSTRAINT "SavedLocation_userId_fkey";
+ALTER TABLE IF EXISTS "SavedLocation" DROP CONSTRAINT IF EXISTS "SavedLocation_userId_fkey";
 
 -- DropIndex
-DROP INDEX "Job_status_idx";
+DROP INDEX IF EXISTS "Job_status_idx";
 
 -- DropIndex
-DROP INDEX "Job_userId_idx";
+DROP INDEX IF EXISTS "Job_userId_idx";
 
 -- DropIndex
-DROP INDEX "Location_jobId_idx";
+DROP INDEX IF EXISTS "Location_jobId_idx";
 
 -- DropIndex
-DROP INDEX "Location_latitude_longitude_idx";
+DROP INDEX IF EXISTS "Location_latitude_longitude_idx";
 
 -- DropIndex
-DROP INDEX "Location_userId_idx";
+DROP INDEX IF EXISTS "Location_userId_idx";
 
 -- DropIndex
-DROP INDEX "User_username_key";
+DROP INDEX IF EXISTS "User_username_key";
 
 -- AlterTable
 ALTER TABLE "Bookmark" DROP COLUMN "address",
@@ -165,25 +165,25 @@ DROP COLUMN "username",
 ALTER COLUMN "name" DROP NOT NULL;
 
 -- DropTable
-DROP TABLE "Building";
+DROP TABLE IF EXISTS "Building";
 
 -- DropTable
-DROP TABLE "BuildingImage";
+DROP TABLE IF EXISTS "BuildingImage";
 
 -- DropTable
-DROP TABLE "BuildingSimilarity";
+DROP TABLE IF EXISTS "BuildingSimilarity";
 
 -- DropTable
-DROP TABLE "Detection";
+DROP TABLE IF EXISTS "Detection";
 
 -- DropTable
-DROP TABLE "Photo";
+DROP TABLE IF EXISTS "Photo";
 
 -- DropTable
-DROP TABLE "PhotoTag";
+DROP TABLE IF EXISTS "PhotoTag";
 
 -- DropTable
-DROP TABLE "SavedLocation";
+DROP TABLE IF EXISTS "SavedLocation";
 
 -- CreateTable
 CREATE TABLE "ApiKey" (

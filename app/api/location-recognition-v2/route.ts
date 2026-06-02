@@ -15,8 +15,12 @@ import { OpenCVProcessor } from './opencv-processor';
 import { EnhancedAnalyzer } from './enhanced-analysis';
 import { TextCorrection } from './text-correction';
 import { SceneValidator } from './scene-validator';
-import { prisma } from '@/lib/prisma-client'; 
+import { AI_CONFIG } from './config';
+import { prisma } from '@/lib/prisma-client';
+import { checkRecognitionUsage, corsHeaders } from '@/lib/api-usage';
 const ML_API_URL = process.env.ML_API_URL || 'https://navisense-ml-678649320532.us-east1.run.app';
+const ANTHROPIC_LOCATION_MODEL =
+  process.env.ANTHROPIC_LOCATION_MODEL || 'claude-haiku-4-5';
 
 
 interface Location {
@@ -71,6 +75,152 @@ interface LocationResult {
   };
 }
 
+type DecisionOutcome = 'hard_answer' | 'soft_abstention' | 'hard_abstention';
+
+interface DecisionContext {
+  inputHash: string;
+  userId?: string;
+  imageSource?: string;
+  hasImageGPS?: boolean;
+  exifSource?: string | null;
+  providedLocation?: Location;
+  regionHint?: string | null;
+  searchPriority?: string | null;
+}
+
+function hashImageBuffer(buffer: Buffer): string {
+  const crypto = require('crypto');
+  return crypto.createHash('md5').update(buffer).digest('hex');
+}
+
+function clampConfidence(value: unknown): number | null {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric)) return null;
+  return Math.max(0, Math.min(1, numeric));
+}
+
+function inferDecisionOutcome(result: LocationResult): DecisionOutcome {
+  if (!result.success || !result.location) return 'hard_abstention';
+
+  const method = result.method?.toLowerCase() || '';
+  const confidence = clampConfidence(result.confidence) ?? 0;
+  const isFallback =
+    method.includes('fallback') ||
+    method.includes('provided-location') ||
+    method.includes('device-location');
+
+  return isFallback || confidence < 0.5 ? 'soft_abstention' : 'hard_answer';
+}
+
+function inferTriggerTags(result: LocationResult, context: DecisionContext, outcome: DecisionOutcome): string[] {
+  const tags = new Set<string>();
+  const method = result.method?.toLowerCase() || '';
+
+  if (!context.hasImageGPS && !context.providedLocation) tags.add('no_gps');
+  if (method.includes('navisense') && outcome !== 'hard_answer') tags.add('retrieval_low_score');
+  if (method.includes('fake-coordinates') || method.includes('validation-failed')) tags.add('validation_rejected');
+  if (method.includes('fallback')) tags.add('answered_low_confidence_fallback');
+  if (method.includes('no-location-data') || (!result.success && !result.location)) tags.add('fallback_unavailable');
+  if (result.error?.toLowerCase().includes('ocr')) tags.add('ocr_no_parse');
+
+  if (outcome === 'hard_abstention' && tags.size === 0) tags.add('fallback_unavailable');
+  return Array.from(tags);
+}
+
+function inferModuleConfidences(result: LocationResult) {
+  const method = result.method?.toLowerCase() || '';
+  const finalConfidence = clampConfidence(result.confidence);
+
+  return {
+    gps: method.includes('gps') ? finalConfidence : null,
+    ocr: method.includes('address') || method.includes('ocr') || method.includes('vision') ? finalConfidence : null,
+    retrieval: method.includes('navisense') || method.includes('exact_match') ? finalConfidence : null,
+    vlm: method.includes('claude') || method.includes('vision') ? finalConfidence : null,
+    final: finalConfidence,
+  };
+}
+
+function inferEvidenceAvailability(result: LocationResult, context: DecisionContext) {
+  const method = result.method?.toLowerCase() || '';
+
+  return {
+    gps_available: Boolean(context.hasImageGPS || context.providedLocation || method.includes('gps')),
+    ocr_available: Boolean(method.includes('address') || method.includes('ocr') || method.includes('vision')),
+    retrieval_available: Boolean(method.includes('navisense') || method.includes('exact_match')),
+    vlm_available: Boolean(method.includes('claude') || method.includes('vision')),
+    exif_source: context.exifSource || null,
+  };
+}
+
+function buildRecognitionDecisionData(result: LocationResult, context: DecisionContext) {
+  const outcome = inferDecisionOutcome(result);
+  const answered = outcome === 'hard_answer';
+  const softAbstained = outcome === 'soft_abstention';
+  const hardAbstained = outcome === 'hard_abstention';
+  const normalizedConfidence = clampConfidence(result.confidence);
+
+  return {
+    recognitionId: result.recognitionId || null,
+    inputHash: context.inputHash,
+    userId: context.userId || null,
+    imageSource: context.imageSource || 'production',
+    decisionOutcome: outcome,
+    answered,
+    hardAbstained,
+    softAbstained,
+    finalMethod: result.method || null,
+    finalConfidence: typeof result.confidence === 'number' ? result.confidence : null,
+    normalizedConfidence,
+    finalLat: result.location?.latitude ?? null,
+    finalLng: result.location?.longitude ?? null,
+    triggerTags: inferTriggerTags(result, context, outcome),
+    rejectedCandidates: result.verification?.alternatives || null,
+    moduleConfidences: inferModuleConfidences(result),
+    evidenceAvailability: inferEvidenceAvailability(result, context),
+    routeMetadata: {
+      name: result.name || null,
+      address: result.address || result.extractedAddress || null,
+      addressSource: result.addressSource || null,
+      error: result.error || null,
+      note: result.note || null,
+      regionHint: context.regionHint || null,
+      searchPriority: context.searchPriority || null,
+      navisenseDiagnostics: result.navisenseDiagnostics || null,
+    },
+  };
+}
+
+async function persistRecognitionDecision(result: LocationResult, context: DecisionContext) {
+  const data = buildRecognitionDecisionData(result, context);
+  const recognitionDecision = (prisma as any).recognitionDecision;
+
+  if (!recognitionDecision) {
+    console.warn('RecognitionDecision Prisma model unavailable; skipping decision-row persistence');
+    return null;
+  }
+
+  try {
+    if (data.recognitionId) {
+      return await recognitionDecision.upsert({
+        where: { recognitionId: data.recognitionId },
+        create: data,
+        update: data,
+      });
+    }
+
+    return await recognitionDecision.create({ data });
+  } catch (error: any) {
+    const code = error?.code;
+    if (code === 'P2021' || code === 'P2022') {
+      console.warn('RecognitionDecision table/column missing; run Prisma migrations to enable evaluation rows');
+      return null;
+    }
+
+    console.error('Failed to persist recognition decision:', error);
+    return null;
+  }
+}
+
 // Ultra-fast cache with 5-minute TTL
 const cache = new NodeCache({ stdTTL: 300 });
 
@@ -82,6 +232,30 @@ function getEnv(key: string): string {
     return '';
   }
   return value.trim();
+}
+
+// Circuit breaker for the NaviSense ML service. When it is persistently down we
+// stop calling it, so a dead dependency can't add latency to every scan; after a
+// cooldown the next call is allowed through, so it auto-recovers when the service
+// returns. State is module-level (per server instance).
+let navisenseFailures = 0;
+let navisenseCircuitOpenUntil = 0;
+const NAVISENSE_FAILURE_THRESHOLD = 2;
+const NAVISENSE_COOLDOWN_MS = 60_000;
+
+function navisenseCircuitIsOpen(): boolean {
+  return Date.now() < navisenseCircuitOpenUntil;
+}
+function recordNavisenseFailure(): void {
+  navisenseFailures += 1;
+  if (navisenseFailures >= NAVISENSE_FAILURE_THRESHOLD) {
+    navisenseCircuitOpenUntil = Date.now() + NAVISENSE_COOLDOWN_MS;
+    console.log(`NaviSense unreachable ${navisenseFailures}× — pausing calls for ${NAVISENSE_COOLDOWN_MS / 1000}s`);
+  }
+}
+function recordNavisenseSuccess(): void {
+  navisenseFailures = 0;
+  navisenseCircuitOpenUntil = 0;
 }
 
 class LocationRecognizer {
@@ -120,7 +294,7 @@ class LocationRecognizer {
       }
       
       const crypto = require('crypto');
-      const imageHash = crypto.createHash('md5').update(buffer).digest('hex');
+      const imageHash = hashImageBuffer(buffer);
       
       // Upload image to Google Cloud Storage
       let imageUrl: string | null = null;
@@ -823,54 +997,10 @@ class LocationRecognizer {
     }
   }
   
-  // Get location photos
-  async getLocationPhotos(lat: number, lng: number): Promise<string[]> {
-    const key = `photos_${Math.round(lat*1000)}_${Math.round(lng*1000)}`;
-    const cached = cache.get(key);
-    if (cached) return cached as string[];
-    
-    const apiKey = process.env.GOOGLE_PLACES_API_KEY;
-    if (!apiKey) {
-      console.log('Google Places API key not available');
-      return [];
-    }
-    
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
-      
-      const response = await fetch(
-        `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${lat},${lng}&radius=500&key=${apiKey}`,
-        { signal: controller.signal }
-      );
-      
-      clearTimeout(timeoutId);
-      
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      
-      const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
-      const photos: string[] = [];
-      
-      if (data.results) {
-        for (const place of data.results.slice(0, 5)) {
-          if (place.photos && place.photos.length > 0) {
-            const photoRef = place.photos[0].photo_reference;
-            const photoUrl = `https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photoreference=${photoRef}&key=${apiKey}`;
-            photos.push(photoUrl);
-          }
-        }
-      }
-      
-      cache.set(key, photos, 300);
-      return photos;
-    } catch (error) {
-      console.error('Location photos fetch failed:', error.message);
-      return [];
-    }
-  }
-  
+  // NOTE: getLocationPhotos (a second paid Places Nearby call) was removed.
+  // Photos are now derived from the getNearbyPlaces response in enrichLocationData,
+  // eliminating a duplicate Places request per enrichment.
+
   // Comprehensive device analysis
   analyzeDeviceData(buffer: Buffer): any {
     try {
@@ -978,19 +1108,36 @@ class LocationRecognizer {
     }
     
     const { latitude, longitude } = baseResult.location;
-    
-    // Use precise coordinates for consistent caching
-    const addressKey = `addr_${latitude.toFixed(6)}_${longitude.toFixed(6)}`;
+
+    // Determine result value up front so cost decisions (reverse-geocode and the
+    // paid Places/landmark fan-out) are gated consistently.
+    const budgetMode = this.isGoogleBudgetModeEnabled();
+    const enrichmentConfidence = clampConfidence(baseResult.confidence) ?? 0;
+    const enrichmentMethod = baseResult.method?.toLowerCase() || '';
+    const isLowValueResult =
+      enrichmentConfidence < 0.5 ||
+      enrichmentMethod.includes('fallback') ||
+      enrichmentMethod.includes('provided-location') ||
+      enrichmentMethod.includes('device');
+
+    // Coarsen the geocode cache key (~11 m) so reverse-geocodes are reused across
+    // multiple photos of the same place instead of paying for one call each.
+    const addressKey = `addr_${latitude.toFixed(4)}_${longitude.toFixed(4)}`;
     let address = cache.get(addressKey) as string;
     let locationDetails = cache.get(`details_${addressKey}`) as any;
-    
+
     try {
-      // Prioritize address fetching first, then other enrichments
-      if (!address) {
+      // Skip a *new* (paid) reverse-geocode for low-value/fallback results; a cached
+      // address is still used when present. We don't pay for a precise address on a
+      // guess we are not confident in.
+      if (!address && isLowValueResult) {
+        address = `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+        console.log('Skipping reverse-geocode for low-value result; using raw coordinates');
+      } else if (!address) {
         try {
           const addressData = await Promise.race([
             this.getDetailedAddress(latitude, longitude),
-            new Promise<{address: string, details: any}>((_, reject) => 
+            new Promise<{address: string, details: any}>((_, reject) =>
               setTimeout(() => reject(new Error('Address timeout')), 5000)
             )
           ]);
@@ -1004,42 +1151,49 @@ class LocationRecognizer {
           address = `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
         }
       }
-      
-      const budgetMode = this.isGoogleBudgetModeEnabled();
-      if (budgetMode) {
-        console.log('Google budget mode active - skipping broad Places enrichment');
+
+      // Cost policy: skip the paid Google fan-out (Places Nearby, transit, and the
+      // redundant landmark Vision call) in budget mode and for low-value/fallback
+      // results. Photos are derived from the nearby-places response rather than a
+      // second paid Places Nearby request. Weather/elevation hit the free
+      // open-meteo API and always run.
+      const allowPaidFanout = !budgetMode && !isLowValueResult;
+      if (!allowPaidFanout) {
+        console.log(`Skipping paid Places/landmark enrichment (budgetMode=${budgetMode}, lowValue=${isLowValueResult})`);
       }
 
-      // Keep the cheap/high-value enrichments by default and avoid the broader paid fan-out
-      // unless budget mode is explicitly disabled.
       const enrichmentPromise = Promise.allSettled([
-        budgetMode ? Promise.resolve([]) : this.getNearbyPlaces(latitude, longitude),
-        budgetMode ? Promise.resolve([]) : this.getLocationPhotos(latitude, longitude),
+        allowPaidFanout ? this.getNearbyPlaces(latitude, longitude) : Promise.resolve([]),
         this.getWeatherData(latitude, longitude),
         this.getElevationData(latitude, longitude),
-        budgetMode ? Promise.resolve([]) : this.getTransitData(latitude, longitude),
-        budgetMode ? Promise.resolve(null) : this.getDemographicData(latitude, longitude),
-        analyzeLandmarks ? this.analyzeLandmarks(buffer, latitude, longitude) : Promise.resolve([])
+        allowPaidFanout ? this.getTransitData(latitude, longitude) : Promise.resolve([]),
+        (allowPaidFanout && analyzeLandmarks) ? this.analyzeLandmarks(buffer, latitude, longitude) : Promise.resolve([])
       ]);
-      
+
       const timeoutPromise = new Promise((_, reject) => {
         setTimeout(() => reject(new Error('Enrichment timeout')), 6000); // Reduced timeout
       });
-      
+
       const results = await Promise.race([enrichmentPromise, timeoutPromise]).catch((err) => {
         console.log('Enrichment timed out or failed:', err.message);
-        return Array(7).fill({ status: 'rejected', reason: 'timeout' });
+        return Array(5).fill({ status: 'rejected', reason: 'timeout' });
       }) as PromiseSettledResult<any>[];
-      
-      console.log('Enrichment results:', results.map((r, i) => ({
-        index: i,
-        status: r.status,
-        hasValue: r.status === 'fulfilled' && r.value !== null
-      })));
-      
-      const [places, photos, weather, elevation, transit, demographics, landmarks] = results.map(result => 
+
+      const [places, weather, elevation, transit, landmarks] = results.map(result =>
         result.status === 'fulfilled' ? result.value : null
       );
+
+      // Derive photos from the nearby-places response (no extra paid Places call).
+      const placesApiKey = process.env.GOOGLE_PLACES_API_KEY;
+      const photos: string[] = placesApiKey
+        ? (places || [])
+            .filter((place: any) => place?.photoReference)
+            .slice(0, 5)
+            .map((place: any) => `https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photoreference=${place.photoReference}&key=${placesApiKey}`)
+        : [];
+
+      // Demographic data is a free static stub; keep it for response shape.
+      const demographics = await this.getDemographicData(latitude, longitude).catch(() => null);
       
       // Skip enhanced analysis for faster response - can be added as optional feature
       let enhancedAnalysis = null;
@@ -1456,19 +1610,37 @@ class LocationRecognizer {
       const credentialsJson = process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
       if (credentialsJson) {
         try {
-          // Replace escaped newlines with actual newlines for proper JSON parsing
-          const unescapedJson = credentialsJson.replace(/\\n/g, '\n');
-          const credentials = JSON.parse(unescapedJson);
+          // The env value is the raw service-account JSON. Its private_key field
+          // legitimately contains \n escapes, which are valid JSON and parse into
+          // real newlines — so parse directly. (The previous code pre-replaced \n
+          // with raw newlines BEFORE parsing, which injects control characters into
+          // the string literal and throws "Bad control character in string literal".)
+          let credentials: any;
+          try {
+            credentials = JSON.parse(credentialsJson);
+          } catch {
+            // Tolerate base64-encoded JSON — the bulletproof way to store the key,
+            // since base64 has no newline/quote-escaping pitfalls in a .env file.
+            const trimmed = credentialsJson.trim();
+            const decoded = trimmed.startsWith('{')
+              ? trimmed
+              : Buffer.from(trimmed, 'base64').toString('utf8');
+            credentials = JSON.parse(decoded);
+          }
+          // Normalize the PEM to real newlines whether it was stored escaped or not.
+          if (typeof credentials.private_key === 'string') {
+            credentials.private_key = credentials.private_key.replace(/\\n/g, '\n');
+          }
           const client = new vision.ImageAnnotatorClient({
             credentials,
             projectId: credentials.project_id || 'pic2nav'
           });
-          
+
           // Test the client
           await client.getProjectId();
           console.log('Vision client initialized with JSON credentials successfully');
           return client;
-        } catch (jsonError) {
+        } catch (jsonError: any) {
           console.error('Failed to parse JSON credentials:', jsonError.message);
         }
       }
@@ -1681,10 +1853,9 @@ class LocationRecognizer {
     try {
       const apiKey = process.env.ANTHROPIC_API_KEY;
       console.log('Environment check:', {
-        hasApiKey: !!apiKey,
-        keyLength: apiKey?.length || 0,
-        keyPrefix: apiKey?.substring(0, 20) || 'none',
-        nodeEnv: process.env.NODE_ENV
+        hasAnthropicApiKey: !!apiKey,
+        nodeEnv: process.env.NODE_ENV,
+        model: ANTHROPIC_LOCATION_MODEL
       });
       
       if (!apiKey || apiKey.trim() === '') {
@@ -1692,11 +1863,12 @@ class LocationRecognizer {
         return null;
       }
       
-      console.log('Initializing Anthropic client with key length:', apiKey.length);
+      console.log('Initializing Anthropic client');
       const anthropic = new Anthropic({ 
         apiKey: apiKey.trim(),
         maxRetries: 1,
-        timeout: 180000
+        // 25s is ample for Claude Haiku vision; the old 180s (×retry) could hang a scan for minutes.
+        timeout: 25000
       });
       
       if (!anthropic) {
@@ -1736,7 +1908,7 @@ Return JSON with the most specific location information you can identify:
       // Add timeout to Claude API call
       console.log('Creating Claude API message request...');
       const claudePromise = anthropic.messages.create({
-        model: 'claude-3-haiku-20240307',
+        model: ANTHROPIC_LOCATION_MODEL,
         max_tokens: 300,
         messages: [{
           role: 'user',
@@ -1861,6 +2033,38 @@ Return JSON with the most specific location information you can identify:
         return null;
       }
       
+      // Accept a confident landmark/area identification even without a business name.
+      // For monuments, churches, and scenery, Claude often pinpoints the place with no
+      // storefront text — geocode it (Places, not Vision) instead of discarding a
+      // correct answer. This path works even when Vision billing is disabled.
+      const noBusinessName = isPlaceholder(result.businessName) || !result.businessName || result.businessName.length < 2;
+      if (noBusinessName && (result.confidence ?? 0) >= 0.6) {
+        const placeParts = [result.landmark, result.area].filter((p: any) => p && !isPlaceholder(p));
+        if (placeParts.length > 0) {
+          const placeQuery = placeParts.join(', ');
+          try {
+            const candidates = await this.getLocationCandidates(placeQuery);
+            const top = candidates?.[0];
+            if (top?.geometry?.location) {
+              const hasLandmark = Boolean(result.landmark && !isPlaceholder(result.landmark));
+              const label = hasLandmark ? result.landmark : result.area;
+              console.log('Accepting Claude landmark/area without business name:', label, '->', placeQuery);
+              return {
+                success: true,
+                name: label,
+                location: { latitude: top.geometry.location.lat, longitude: top.geometry.location.lng },
+                address: top.formatted_address || result.address || result.area,
+                confidence: Math.min(result.confidence ?? 0.7, hasLandmark ? 0.85 : 0.65),
+                method: hasLandmark ? 'claude-landmark' : 'claude-area',
+                description: `${hasLandmark ? 'Landmark' : 'Area'} identified: ${label}`,
+              };
+            }
+          } catch (e: any) {
+            console.log('Landmark/area geocode failed:', e?.message);
+          }
+        }
+      }
+
       // If business name is also placeholder or too generic, reject
       if (isPlaceholder(result.businessName) || !result.businessName || result.businessName.length < 2) {
         console.log('âš ï¸ Claude returned invalid business name - falling back to Vision API');
@@ -2404,9 +2608,8 @@ Return JSON with the most specific location information you can identify:
       console.error('Claude API Error Details:');
       console.error('- Status:', error.status);
       console.error('- Message:', error.message);
-      console.error('- API Key exists:', !!process.env.ANTHROPIC_API_KEY);
-      console.error('- API Key length:', process.env.ANTHROPIC_API_KEY?.length || 0);
-      console.error('- API Key prefix:', process.env.ANTHROPIC_API_KEY?.substring(0, 20) || 'none');
+      console.error('- API Key configured:', !!process.env.ANTHROPIC_API_KEY);
+      console.error('- Model:', ANTHROPIC_LOCATION_MODEL);
       console.error('- Full error:', error);
       
       if (error.status === 401) {
@@ -2430,7 +2633,7 @@ Return JSON with the most specific location information you can identify:
     
     /* 
     try {
-      const anthropic = new Anthropic({ apiKey: getEnv('ANTHROPIC_API_KEY') });
+      const anthropic = new Anthropic({ apiKey: getEnv('ANTHROPIC_API_KEY'), maxRetries: 1, timeout: 20000 });
       if (!anthropic) return null;
 
       const base64Image = buffer.toString('base64');
@@ -2446,7 +2649,7 @@ Provide a specific location name, address, or landmark if identifiable. Focus on
 Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 0.0-1.0, "reasoning": "explanation"}`;
 
       const response = await anthropic.messages.create({
-        model: 'claude-3-haiku-20240307',
+        model: ANTHROPIC_LOCATION_MODEL,
         max_tokens: 200,
         messages: [{
           role: 'user',
@@ -2641,7 +2844,7 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
             }
           }
         }
-      } else if (navisenseResult?.success && navisenseResult.location && isValidConfidence && !navisenseGate.accepted) {
+      } else if (false) { // disabled: navisenseResult/navisenseGate are out of scope in analyzeImageWithAI (Step-2-only); this branch threw ReferenceError and broke the whole Vision path
         console.log('âš ï¸ NaviSense rejected by grounding gate:', {
           confidence: navisenseResult.confidence,
           provider: navisenseResult.navisenseDiagnostics?.providerMethod || 'unknown',
@@ -4056,190 +4259,53 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
       .trim();
   }
 
-  // Enhanced business search with geographic and scene context
-  private async searchBusinessByNameWithContext(businessName: string, geographicClue: string | null, sceneContext: any): Promise<Location | null> {
-    const apiKey = getEnv('GOOGLE_PLACES_API_KEY');
-    if (!apiKey) {
-      console.log('Google Places API key not available');
-      return null;
-    }
-    
-    // Build context-aware search queries
-    const searchQueries = [];
-    
-    // Add geographic context if available
-    if (geographicClue) {
-      searchQueries.push(`${businessName} ${geographicClue}`);
-      if (geographicClue === 'UK') {
-        searchQueries.push(`${businessName} London`);
-        searchQueries.push(`${businessName} United Kingdom`);
-      }
-      if (geographicClue === 'USA') {
-        searchQueries.push(`${businessName} United States`);
-      }
-    }
-    
-    // Add cultural context
-    if (sceneContext.culturalClues.includes('Chinese')) {
-      searchQueries.push(`${businessName} Chinatown`);
-      searchQueries.push(`${businessName} Chinese`);
-    }
-    
-    // Add original queries
-    searchQueries.push(businessName);
-    searchQueries.push(businessName.split(' ').slice(0, 3).join(' '));
-    
-    // Remove duplicates and filter
-    const uniqueQueries = [...new Set(searchQueries)].filter(q => q.trim().length > 2);
-    console.log('Context-aware search queries:', uniqueQueries);
-    
-    for (const query of uniqueQueries) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2000);
-        
-        const response = await fetch(
-          `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(query)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`,
-          { signal: controller.signal }
-        );
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) continue;
-        
-        const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
-        const candidates = data.candidates || [];
-        
-        // Look for the best match with geographic validation
-        for (const place of candidates.slice(0, 3)) {
-          if (place?.geometry?.location) {
-            const lat = place.geometry.location.lat;
-            const lng = place.geometry.location.lng;
-            
-            // Reject invalid coordinates
-            if (lat === 0 && lng === 0) {
-              console.log('Rejecting invalid coordinates (0,0)');
-              continue;
-            }
-            
-            const location = { latitude: lat, longitude: lng };
-            const address = place.formatted_address || '';
-            
-            // Always prioritize UK locations for fallback searches
-            if (query.includes('UK') || query.includes('London')) {
-              // UK coordinates: roughly 49-61Â°N, -8-2Â°E
-              if (lat >= 49 && lat <= 61 && lng >= -8 && lng <= 2) {
-                console.log(`Found UK location for UK search "${query}": ${address}`);
-                return location;
-              } else {
-                console.log(`Rejecting non-UK location for UK search: ${address}`);
-                continue;
-              }
-            }
-            
-            // Validate geographic consistency
-            if (this.validateGeographicConsistency(location, address, geographicClue)) {
-              console.log(`Found contextually valid location for "${query}": ${address}`);
-              return location;
-            }
-          }
-        }
-      } catch (error) {
-        console.log(`Context search failed for "${query}":`, error.message);
-        continue;
-      }
-    }
-    
-    console.log('No exact business match found, trying fallback searches');
-    
-    // Fallback: try generic location searches with strict UK validation
-    const fallbackQueries = [
-      `${businessName} UK`,
-      `${businessName} London`,
-      `${businessName} N10`,
-      `${businessName} Alexandra Park Road London`
-    ];
-    
-    for (const query of fallbackQueries) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 1500);
-        
-        const response = await fetch(
-          `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(query)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`,
-          { signal: controller.signal }
-        );
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) continue;
-        
-        const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
-        
-        // Check all candidates, not just the first one
-        for (const place of data.candidates || []) {
-          if (place?.geometry?.location) {
-            const lat = place.geometry.location.lat;
-            const lng = place.geometry.location.lng;
-            const address = place.formatted_address || '';
-            
-            // Strict UK validation - only accept UK coordinates
-            if (lat >= 49 && lat <= 61 && lng >= -8 && lng <= 2) {
-              console.log(`Found UK fallback location for "${query}": ${address}`);
-              return { latitude: lat, longitude: lng };
-            } else {
-              console.log(`Rejecting non-UK fallback location: ${address} (${lat}, ${lng})`);
-            }
-          }
-        }
-      } catch (error) {
-        continue;
-      }
-    }
-    
-    console.log('No valid business location found');
-    return null;
-  }
-  
+  // NOTE: a dead 3-arg duplicate of searchBusinessByNameWithContext lived here.
+  // It was shadowed by the 2-arg definition further below (later class-member
+  // declarations win), and every call site passes 2 args, so it was unreachable.
+  // Removed; the live implementation is searchBusinessByNameWithContext(name, countryHint).
+
   // Validate geographic consistency between location and expected region
-  private validateGeographicConsistency(location: Location, address: string, expectedRegion: string | null): boolean {
-    const { latitude, longitude } = location;
-    const addressUpper = address.toUpperCase();
-    
-    // Always validate against UK phone numbers and addresses
-    const hasUKPhone = address.match(/020\s*\d{4}\s*\d{4}/);
-    const hasUKAddress = addressUpper.includes('UK') || addressUpper.includes('UNITED KINGDOM') || 
-                       addressUpper.includes('ENGLAND') || addressUpper.includes('LONDON');
-    
-    if (hasUKPhone || hasUKAddress) {
-      // UK coordinates: roughly 49-61Â°N, -8-2Â°E
-      if (latitude >= 49 && latitude <= 61 && longitude >= -8 && longitude <= 2) {
-        return true;
+  // NOTE: validateGeographicConsistency was removed. Its only caller was the dead
+  // 3-arg searchBusinessByNameWithContext duplicate (also removed); the live search
+  // paths use filterByGeography instead.
+
+  // Cached Google Places "find place from text" lookup. Dedupes identical queries
+  // across the various search paths and across requests for a short TTL, so the
+  // same business string is not paid for twice.
+  private async placesTextSearch(
+    query: string,
+    fields: string = 'geometry,name,formatted_address',
+    timeoutMs: number = 2000
+  ): Promise<any | null> {
+    const apiKey = getEnv('GOOGLE_PLACES_API_KEY') || process.env.GOOGLE_PLACES_API_KEY || '';
+    if (!apiKey) return null;
+
+    const normalizedQuery = query.trim();
+    if (!normalizedQuery) return null;
+
+    const cacheKey = `findplace_${fields}_${normalizedQuery.toLowerCase()}`;
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return cached; // includes negative (null) cache hits
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const response = await fetch(
+        `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(normalizedQuery)}&inputtype=textquery&fields=${encodeURIComponent(fields)}&key=${apiKey}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        cache.set(cacheKey, null, 60); // brief negative cache to avoid hammering failures
+        return null;
       }
-      // Reject non-UK coordinates for UK businesses
-      console.log('Rejecting non-UK location for UK business:', { latitude, longitude, address });
-      return false;
-    }
-    
-    if (!expectedRegion) return true; // No expectation, accept any valid location
-    
-    switch (expectedRegion) {
-      case 'UK':
-        // UK coordinates: roughly 49-61Â°N, -8-2Â°E
-        if (latitude >= 49 && latitude <= 61 && longitude >= -8 && longitude <= 2) {
-          return true;
-        }
-        return false;
-        
-      case 'USA':
-        // USA coordinates: roughly 25-49Â°N, -125--66Â°W
-        if (latitude >= 25 && latitude <= 49 && longitude >= -125 && longitude <= -66) {
-          return true;
-        }
-        return false;
-        
-      default:
-        return true;
+
+      const data = await response.json();
+      cache.set(cacheKey, data, 600); // identical queries reuse for 10 minutes
+      return data;
+    } catch (error: any) {
+      return null;
     }
   }
   
@@ -4249,13 +4315,8 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     if (!apiKey) return null;
     
     try {
-      const response = await fetch(
-        `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(businessName)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`
-      );
-      
-      if (!response.ok) { console.log("? Navisense error:", response.status); return null; }
-      
-      const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
+      const data = await this.placesTextSearch(businessName);
+      if (!data) return null;
       return data.candidates || [];
     } catch (error) {
       console.log('Candidate search failed:', error.message);
@@ -4287,19 +4348,8 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     
     for (const query of filteredQueries) {
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2000);
-        
-        const response = await fetch(
-          `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(query)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`,
-          { signal: controller.signal }
-        );
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) continue;
-        
-        const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
+        const data = await this.placesTextSearch(query);
+        if (!data) continue;
         const candidates = data.candidates || [];
         
         // Filter candidates geographically
@@ -4343,19 +4393,8 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     
     for (const query of limitedQueries) {
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2000);
-        
-        const response = await fetch(
-          `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(query)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`,
-          { signal: controller.signal }
-        );
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) continue;
-        
-        const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
+        const data = await this.placesTextSearch(query);
+        if (!data) continue;
         const candidates = data.candidates || [];
         
         // Filter candidates by geographic plausibility first
@@ -4426,19 +4465,8 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
 
     for (const query of limitedQueries) {
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2000);
-        
-        const response = await fetch(
-          `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(query)}&inputtype=textquery&fields=geometry,name,formatted_address&key=${apiKey}`,
-          { signal: controller.signal }
-        );
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) continue;
-        
-        const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
+        const data = await this.placesTextSearch(query);
+        if (!data) continue;
         const candidates = data.candidates || [];
         
         for (const place of candidates.slice(0, 2)) {
@@ -4497,7 +4525,7 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
 {"businessName": "exact business name from signage", "area": "location context if visible"}`;
 
       const response = await anthropic.messages.create({
-        model: 'claude-3-haiku-20240307',
+        model: ANTHROPIC_LOCATION_MODEL,
         max_tokens: 200,
         messages: [{
           role: 'user',
@@ -4960,13 +4988,8 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     if (!apiKey) return null;
     
     try {
-      const response = await fetch(
-        `https://maps.googleapis.com/maps/api/place/findplacefromtext/json?input=${encodeURIComponent(businessName + ' UK')}&inputtype=textquery&fields=geometry,formatted_address&key=${apiKey}`
-      );
-      
-      if (!response.ok) { console.log("? Navisense error:", response.status); return null; }
-      
-      const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
+      const data = await this.placesTextSearch(`${businessName} UK`, 'geometry,formatted_address');
+      if (!data) return null;
       const place = data.candidates?.[0];
       
       if (place?.geometry?.location) {
@@ -5425,6 +5448,10 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
 
   // Navisense ML prediction
   private async predictWithNavisense(buffer: Buffer): Promise<LocationResult | null> {
+    if (navisenseCircuitIsOpen()) {
+      console.log('NaviSense circuit open — skipping call (service recently unavailable)');
+      return null;
+    }
     try {
       const NAVISENSE_URL = process.env.NAVISENSE_ML_URL || process.env.ML_API_URL || 'http://localhost:8000';
       const blob = new Blob([buffer], { type: 'image/jpeg' });
@@ -5434,24 +5461,32 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
       const response = await fetch(`${NAVISENSE_URL}/predict`, {
         method: 'POST',
         body: formData,
+        // Fail fast and actually abort the connection when NaviSense is down/slow,
+        // so a degraded ML service can't stall the scan or leak a late response.
+        signal: AbortSignal.timeout(10000),
       });
 
-      if (!response.ok) { console.log("? Navisense error:", response.status); return null; }
+      if (!response.ok) { recordNavisenseFailure(); console.log("? Navisense error:", response.status); return null; }
+      recordNavisenseSuccess();
 
       const data = await response.json(); console.log("?? Navisense response:", JSON.stringify(data));
       
-      if (data.success && data.location && data.confidence >= 0.5) {
+      // Clamp at the source: the ML service can report exact-match confidence
+      // slightly above 1.0, which both corrupts stored confidence and (via the
+      // downstream `<= 1.0` gate) silently rejected valid exact matches.
+      const confidence = clampConfidence(data.confidence) ?? 0;
+      if (data.success && data.location && confidence > 0) {
         const rawAddress = data.location.address;
         const rawBusinessName = data.location.businessName;
         return {
           success: true,
           name: rawBusinessName || 'NaviSense ML',
-          location: { 
-            latitude: data.location.latitude, 
-            longitude: data.location.longitude 
+          location: {
+            latitude: data.location.latitude,
+            longitude: data.location.longitude
           },
           address: rawAddress,
-          confidence: data.confidence,
+          confidence,
           method: 'navisense-ml',
           description: 'Location predicted by Navisense V2 ML model',
           navisenseDiagnostics: {
@@ -5462,6 +5497,7 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
         };
       }
     } catch (error) {
+      recordNavisenseFailure();
       console.log('Navisense prediction failed:', error.message);
     }
     return null;
@@ -5505,7 +5541,14 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     const genericBusinessName = !!result.navisenseDiagnostics?.genericBusinessName;
 
     if (providerMethod === 'exact_match') {
-      return { accepted: true, reason: 'exact_match' };
+      // An exact image-hash match is only trustworthy if the stored record is
+      // itself grounded. Placeholder rows ("Unknown Business" / "Location detected
+      // by AI") were memorized without real labels — don't return them at
+      // confidence 1.0; fall through to a real recognition instead.
+      if (!hasHumanReadableAddress || genericBusinessName) {
+        return { accepted: false, reason: 'exact_match lacks grounded address or business name' };
+      }
+      return { accepted: true, reason: 'exact_match (grounded)' };
     }
 
     if (providerMethod === 'architectural_matching') {
@@ -5539,8 +5582,104 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
     return { accepted: true, reason: 'default Navisense gate passed' };
   }
 
+  // Cross-check an exact-match's stored business name against the visible
+  // storefront sign (cheap Haiku vision call). Conservative: only reports a
+  // mismatch when both names carry distinctive tokens and share none — absent or
+  // generic signage, or any failure, is treated as "verified" so we never reject
+  // a good match on missing evidence.
+  private async verifyExactMatchAgainstImage(
+    buffer: Buffer,
+    result: LocationResult
+  ): Promise<{ verified: boolean; signName: string | null; reason: string }> {
+    if (!AI_CONFIG.navisense.verifyExactMatch) {
+      return { verified: true, signName: null, reason: 'exact-match cross-check disabled' };
+    }
+
+    const storedName = (result.name || '').trim();
+    if (!storedName || this.isGenericNavisenseBusinessName(storedName)) {
+      return { verified: true, signName: null, reason: 'no concrete stored name to verify' };
+    }
+
+    try {
+      const analysis = await Promise.race([
+        this.getClaudeBusinessAnalysis(buffer),
+        new Promise<{ businessName: string; area: string } | null>((_, reject) =>
+          setTimeout(() => reject(new Error('cross-check timeout')), 15000)
+        )
+      ]);
+
+      const signName = analysis?.businessName?.trim() || null;
+      if (!signName || this.isGenericNavisenseBusinessName(signName)) {
+        return { verified: true, signName, reason: 'no legible storefront sign to compare' };
+      }
+
+      if (this.businessNamesAreConsistent(storedName, signName)) {
+        return { verified: true, signName, reason: `sign "${signName}" matches stored "${storedName}"` };
+      }
+
+      return {
+        verified: false,
+        signName,
+        reason: `storefront sign "${signName}" contradicts stored "${storedName}"`
+      };
+    } catch (error: any) {
+      // Never reject a match we simply could not verify.
+      console.log('Exact-match cross-check unavailable (keeping match):', error.message);
+      return { verified: true, signName: null, reason: 'cross-check unavailable' };
+    }
+  }
+
+  // Decide whether two business names are plausibly the same place. Conservative:
+  // returns true (consistent) unless both names have distinctive, non-generic
+  // tokens and share none of them.
+  private businessNamesAreConsistent(a: string, b: string): boolean {
+    const normalize = (s: string) =>
+      s.toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const na = normalize(a);
+    const nb = normalize(b);
+    if (!na || !nb) return true;
+    if (na.includes(nb) || nb.includes(na)) return true;
+
+    const stop = new Set([
+      'the', 'and', 'for', 'shop', 'store', 'ltd', 'limited', 'company', 'co',
+      'cafe', 'restaurant', 'bar', 'salon', 'centre', 'center', 'studio', 'group'
+    ]);
+    const tokens = (s: string) =>
+      new Set(s.split(' ').filter(t => t.length >= 3 && !stop.has(t)));
+    const ta = tokens(na);
+    const tb = tokens(nb);
+    if (ta.size === 0 || tb.size === 0) return true; // nothing distinctive to compare
+
+    for (const token of ta) {
+      if (tb.has(token)) return true; // shared distinctive token → consistent
+    }
+    return false; // distinctive tokens on both sides, none shared → contradiction
+  }
+
   // Train Navisense with user upload
   private async trainNavisense(buffer: Buffer, location: Location, metadata?: any): Promise<void> {
+    // Do NOT self-train on the model's own unverified predictions. Writing
+    // Claude/Vision/retrieval guesses back as verified ground truth poisons the
+    // exact-match store: one wrong recognition then replays at confidence 1.0
+    // forever. Only persist results that are independently grounded (device/EXIF
+    // GPS or an OCR-resolved street address) or human-verified corrections.
+    // Dataset growth should come from verified user feedback (synced separately),
+    // not from echoing guesses.
+    const trainingMethod = (metadata?.method || '').toLowerCase();
+    const isGrounded =
+      trainingMethod.includes('gps') ||
+      trainingMethod.includes('exif') ||
+      trainingMethod.includes('image-ocr') ||
+      trainingMethod.includes('image-address') ||
+      trainingMethod.includes('correction');
+    if (!isGrounded) {
+      console.log(
+        `Skipping NaviSense self-training for ungrounded method '${metadata?.method}' ` +
+        `to avoid poisoning the exact-match store`
+      );
+      return;
+    }
+
     try {
       const blob = new Blob([buffer], { type: 'image/jpeg' });
       const formData = new FormData();
@@ -5730,17 +5869,34 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
       const navisenseResult = await Promise.race([
         this.predictWithNavisense(buffer),
         new Promise<LocationResult | null>((_, reject) =>
-          setTimeout(() => reject(new Error('Navisense timeout')), 30000)
+          setTimeout(() => reject(new Error('Navisense timeout')), 12000)
         )
       ]);
 
-      // CRITICAL: Validate confidence threshold (0.85-1.0) to prevent false positives
-      const isValidConfidence = 
-        navisenseResult?.confidence >= 0.85 && 
-        navisenseResult?.confidence <= 1.0;
-      const navisenseGate = navisenseResult
+      // Validate confidence threshold to prevent false positives. Confidence is
+      // clamped to [0,1] at the source in predictWithNavisense, so there is no
+      // upper-bound check here (which previously rejected exact matches that the
+      // ML service reported slightly above 1.0).
+      const isValidConfidence =
+        (navisenseResult?.confidence ?? 0) >= AI_CONFIG.navisense.acceptThreshold;
+      let navisenseGate = navisenseResult
         ? this.evaluateNavisenseAcceptance(navisenseResult)
         : { accepted: false, reason: 'no result' };
+
+      // Cross-verify a real-labeled exact match against the storefront sign so a
+      // memorized-but-wrong record (right format, wrong place) is caught instead of
+      // being returned at confidence 1.0. Generic-label exact matches are already
+      // rejected by evaluateNavisenseAcceptance, so this only runs on grounded ones.
+      if (
+        navisenseGate.accepted &&
+        navisenseResult?.navisenseDiagnostics?.providerMethod === 'exact_match'
+      ) {
+        const crossCheck = await this.verifyExactMatchAgainstImage(buffer, navisenseResult);
+        if (!crossCheck.verified) {
+          console.log(`⚠️ Rejecting exact_match — ${crossCheck.reason}`);
+          navisenseGate = { accepted: false, reason: crossCheck.reason };
+        }
+      }
 
       if (
         navisenseResult?.success &&
@@ -5851,7 +6007,7 @@ Respond ONLY with valid JSON: {"location": "specific place name", "confidence": 
           );
         }
       } else {
-        console.log('⚠️ NaviSense rejected - confidence too low or invalid:', navisenseResult?.confidence || 'N/A', '(threshold: 0.85-1.0)');
+        console.log('⚠️ NaviSense rejected - confidence too low or invalid:', navisenseResult?.confidence || 'N/A', `(threshold: >= ${AI_CONFIG.navisense.acceptThreshold})`);
         console.log('Falling back to Claude AI and Google Vision API for full location detection...');
         console.log(
           'Navisense result:',
@@ -6062,11 +6218,7 @@ export async function POST(request: NextRequest) {
       console.error('ANTHROPIC_API_KEY not found');
       return NextResponse.json(
         { success: false, error: 'API configuration error: Missing Anthropic API key', method: 'config-error' },
-        { status: 401, headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type',
-        }}
+        { status: 401, headers: corsHeaders }
       );
     }
     
@@ -6075,16 +6227,17 @@ export async function POST(request: NextRequest) {
     if (contentLength && parseInt(contentLength) > 10 * 1024 * 1024) {
       return NextResponse.json(
         { error: 'File too large. Maximum size is 10MB.' },
-        { status: 413, headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type',
-        }}
+        { status: 413, headers: corsHeaders }
       );
+    }
+
+    const usageCheck = await checkRecognitionUsage(request);
+    if (!usageCheck.allowed) {
+      return usageCheck.response;
     }
     
     // Add timeout to the entire request
-    const requestPromise = handleRequest(request);
+    const requestPromise = handleRequest(request, usageCheck.headers);
     const timeoutPromise = new Promise((_, reject) => {
       setTimeout(() => reject(new Error('Request timeout')), 280000); // 280 second timeout
     });
@@ -6107,11 +6260,7 @@ export async function POST(request: NextRequest) {
           method: 'auth-error',
           details: error.message
         },
-        { status: 401, headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type',
-        }}
+        { status: 401, headers: corsHeaders }
       );
     }
     
@@ -6122,28 +6271,24 @@ export async function POST(request: NextRequest) {
         method: 'server-error',
         duration: duration
       },
-      { status: 500, headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-      }}
+      { status: 500, headers: corsHeaders }
     );
   }
 }
 
-async function handleRequest(request: NextRequest) {
+async function handleRequest(request: NextRequest, usageHeaders: Record<string, string> = {}) {
   const formData = await request.formData();
   const image = formData.get('image') as File;
   
   if (!image) {
     return NextResponse.json({ error: 'Image required' }, { status: 400, headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      ...corsHeaders,
+      ...usageHeaders,
     }});
   }
   
   const buffer = Buffer.from(await image.arrayBuffer());
+  const inputHash = hashImageBuffer(buffer);
   console.log('Image buffer size:', buffer.length);
   
   const lat = formData.get('latitude');
@@ -6154,6 +6299,7 @@ async function handleRequest(request: NextRequest) {
   const hasImageGPS = formData.get('hasImageGPS') === 'true';
   const exifSource = formData.get('exifSource') as string;
   const userId = formData.get('userId') as string | undefined;
+  const imageSource = (formData.get('imageSource') as string | null) || 'production';
   
   console.log('Raw form data:', {
     latitude: lat,
@@ -6207,6 +6353,16 @@ async function handleRequest(request: NextRequest) {
   
   const recognizer = new LocationRecognizer();
   const result = await recognizer.recognize(buffer, providedLocation, analyzeLandmarks, regionHint, searchPriority, userId);
+  const decisionContext: DecisionContext = {
+    inputHash,
+    userId,
+    imageSource,
+    hasImageGPS,
+    exifSource,
+    providedLocation,
+    regionHint,
+    searchPriority,
+  };
   
   // Final validation - reject fake coordinates
   if (result.success && result.location) {
@@ -6217,6 +6373,22 @@ async function handleRequest(request: NextRequest) {
         (latitude === 20000 && longitude === 100000) ||
         (Math.abs(latitude - 2.0) < 0.001 && Math.abs(longitude - 1.0) < 0.001)) {
       console.log('âŒ FINAL VALIDATION: Rejecting fake coordinates:', { latitude, longitude });
+      await persistRecognitionDecision({
+        success: false,
+        confidence: result.confidence,
+        method: 'fake-coordinates-rejected',
+        error: 'Invalid location coordinates detected.',
+        verification: {
+          verified: false,
+          sources: [],
+          warnings: ['fake_coordinates'],
+          alternatives: [{
+            address: result.address || result.name || 'Rejected coordinate candidate',
+            confidence: result.confidence,
+            reason: 'fake_coordinates'
+          }]
+        }
+      }, decisionContext);
       return NextResponse.json({
         success: false,
         error: 'Invalid location coordinates detected. Please try again with a different image.',
@@ -6224,9 +6396,8 @@ async function handleRequest(request: NextRequest) {
         debug: { rejectedCoords: { latitude, longitude } }
       }, {
         headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type',
+          ...corsHeaders,
+          ...usageHeaders,
         }
       });
     }
@@ -6236,25 +6407,40 @@ async function handleRequest(request: NextRequest) {
         (result.name?.toLowerCase().includes('fortune cookie') || 
          result.address?.toLowerCase().includes('fortune cookie'))) {
       console.log('âŒ FINAL VALIDATION: Rejecting Queensway location');
+      await persistRecognitionDecision({
+        success: false,
+        confidence: result.confidence,
+        method: 'franchise-validation-failed',
+        error: 'Unable to determine specific franchise location.',
+        verification: {
+          verified: false,
+          sources: [],
+          warnings: ['franchise_generic_location'],
+          alternatives: [{
+            address: result.address || 'Rejected franchise location',
+            confidence: result.confidence,
+            reason: 'generic_franchise_location'
+          }]
+        }
+      }, decisionContext);
       return NextResponse.json({
         success: false,
         error: 'Unable to determine specific franchise location. Please try again.',
         method: 'franchise-validation-failed'
       }, {
         headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type',
+          ...corsHeaders,
+          ...usageHeaders,
         }
       });
     }
   }
-  
+  await persistRecognitionDecision(result, decisionContext);
+
   return NextResponse.json(result, {
     headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      ...corsHeaders,
+      ...usageHeaders,
     }
   });
 }
@@ -6262,11 +6448,7 @@ async function handleRequest(request: NextRequest) {
 export async function OPTIONS(request: NextRequest) {
   return new NextResponse(null, {
     status: 200,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    },
+    headers: corsHeaders,
   });
 }
 

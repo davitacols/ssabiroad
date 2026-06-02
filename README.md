@@ -1,138 +1,88 @@
-# SSABIRoad - Smart Structural Analysis & Building Information Road
+# Pic2Nav
 
-SSABIRoad is a sophisticated web application built with Next.js that provides comprehensive architectural and location analysis capabilities. The platform combines computer vision, geospatial data, and artificial intelligence to analyze buildings, locations, and urban environments.
+**Find where a photo was taken — and trust the answer.**
 
-## 🌟 Features
+Pic2Nav is a hybrid photo-geolocation system. Give it an image and it returns a
+location *with its evidence*: which signals fired (GPS, storefront text, visual
+retrieval, scene reasoning), how confident it is on a calibrated scale, and —
+crucially — it **abstains instead of guessing** when the evidence can't support a
+claim. The product thesis is one line: **evidence, not guesses.**
 
-- **Building Analysis**
-  - Architectural style detection
-  - Material analysis
-  - Basic structural condition assessment
-  - Landmark recognition
-  - Building comparison tools
+This repo is the Next.js web app, the recognition API, and the NaviSense ML
+retrieval service. The research behind the abstention/calibration model lives in
+[`paper/`](paper/pic2nav-abstention-calibration-paper.md).
 
-- **Location Intelligence**
-  - Precise geolocation tracking
-  - Walkability and bike scores
-  - Environmental metrics (air quality)
-  - Weather data integration
-  - Crime reporting system
+---
 
-- **Smart Detection System**
-  - Image-based building recognition
-  - Landmark detection
-  - Text recognition in architectural contexts
-  - Similarity matching between buildings
+## How it works
 
-- **User Features**
-  - Personal accounts and profiles
-  - Saved locations
-  - Building bookmarks
-  - Detection history
-  - Custom building collections
+An image is routed through an **evidence hierarchy** — cheap, deterministic signals
+first; expensive reasoning only when needed — then a validation layer decides whether
+to answer or abstain.
 
-- **Professional Tools**
-  - Bulk EXIF data processing
-  - GPS geotagging for photos
-  - Multi-photo selection and editing
-  - Metadata optimization
-  - Processing history tracking
+```
+Input image
+  ├─ EXIF / GPS          direct metadata, when present and valid
+  ├─ OCR / visible text  storefront signs, street names, addresses  (Google Vision)
+  ├─ Retrieval           match against learned place memory          (NaviSense ML)
+  ├─ Scene reasoning     landmarks, regional cues                    (Claude)
+  └─ Validation layer ─▶ Answer (location + calibrated confidence + evidence trail)
+                      └▶ Abstain (no location + reason tag)
+```
 
-## 🛠 Technology Stack
+Every result carries a **graded state** — `exact answer`, `bounded guess`,
+`evidence summary`, `ask for more`, or `hard abstain` — surfaced in the UI by the
+**Evidence Panel**. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- **Frontend**
-  - Next.js 15
-  - React 18
-  - TailwindCSS
-  - Radix UI Components
-  - Leaflet for maps
-  - Responsive design
+## Quickstart
 
-- **Backend**
-  - Prisma ORM
-  - PostgreSQL Database
-  - JWT Authentication
-  - Google Cloud Vision API integration
-  - AWS S3 for file storage
+```bash
+npm install
+cp .env.example .env.local      # then fill in the values — see docs/SETUP.md
+npx prisma generate
+npm run dev                     # http://localhost:3000
+```
 
-- **APIs & Services**
-  - Location services
-  - Weather data
-  - Maps integration
-  - AI/ML processing
+Recognition also needs the NaviSense ML service running and a few API keys
+(Anthropic, Google Vision/Places). The full walkthrough — including the
+credentials gotchas — is in **[docs/SETUP.md](docs/SETUP.md)**.
 
-## 🚀 Getting Started
+## Project structure
 
-1. **Clone the repository**
+```
+app/            Next.js App Router — pages + API routes
+  api/location-recognition-v2/   the live recognition pipeline
+  camera/        the scanner UI            research/  publications/  api-access/
+components/
+  ui/            design system (evidence-panel, icons, primitives)
+  pic2nav/       product components (camera-minimal-v3 is the live scanner)
+lib/             shared logic (auth, db, api-usage/quota, uploads)
+prisma/          schema + migrations
+navisense-ml/    Python ML retrieval service (CLIP + Pinecone + geocells)
+paper/           the abstention & calibration research paper
+docs/            architecture, setup, contributing  (docs/notes/ = archived history)
+deploy/          deployment & ML-ops scripts
+scripts/         operational scripts  (scripts/legacy/ = one-off dev scripts)
+public/          static assets  (buildings/ test photos, test-noexif/ labeled set)
+```
 
-2. **Install dependencies**
-   ```bash
-   npm install
-   # or
-   yarn install
-   ```
+## Tech stack
 
-3. **Set up environment variables**
-   Create a `.env` file with the following variables:
-   ```
-   POSTGRES_PRISMA_URL=your_prisma_url
-   POSTGRES_URL_NON_POOLING=your_non_pooling_url
-   ```
+Next.js 15 (App Router) · React 19 · TypeScript · Tailwind CSS · Prisma + PostgreSQL
+(Neon) · Anthropic Claude · Google Cloud Vision & Places · NaviSense ML (Python,
+CLIP, Pinecone) · JWT auth.
 
-4. **Generate Prisma client**
-   ```bash
-   npx prisma generate
-   ```
+## Documentation
 
-5. **Run the development server**
-   ```bash
-   npm run dev
-   # or
-   yarn dev
-   ```
+| Doc | What's in it |
+| --- | --- |
+| [docs/SETUP.md](docs/SETUP.md) | Environment variables, database, ML service, common issues |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | The recognition pipeline, confidence model, design system, directory map, tech debt |
+| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | Conventions, where things go, design rules |
+| [paper/](paper/pic2nav-abstention-calibration-paper.md) | The research: calibration, coverage, abstention |
 
-6. Open [http://localhost:3000](http://localhost:3000) with your browser to see the application.
+## Status
 
-## 📱 Mobile App (Pic2Nav)
-
-The mobile companion app provides photo location analysis and professional tools:
-
-- **Photo Scanner**: Identify locations from images using GPS data and visual analysis
-- **Professional Tools**: 
-  - Bulk EXIF editor for metadata management
-  - GPS geotagging tool for adding location data
-  - Multi-photo processing capabilities
-  - Processing history and file management
-- **Location Management**: Save, share, and organize discovered locations
-- **Cross-platform**: Built with React Native and Expo
-
-## 📚 Project Structure
-
-- `/app` - Next.js application routes and pages
-- `/mobile-fixed` - React Native mobile app
-- `/components` - Reusable React components
-- `/prisma` - Database schema and migrations
-- `/public` - Static assets
-- `/lib` - Utility functions and shared logic
-- `/types` - TypeScript type definitions
-
-## 🔒 Security
-
-The application implements several security measures:
-- JWT authentication
-- Password hashing with bcrypt
-- Rate limiting
-- Secure database connections
-- Protected API routes
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## 📄 License
-
-This project is proprietary software. All rights reserved.
-
-## 🔧 Support
-
-For support, please open an issue in the repository or contact the development team.
+Working system with a deployed recognition pipeline and a small but growing
+evaluation corpus. The research is an honest, preliminary calibration study — see
+the in-app `/research` page and the paper. License: proprietary, all rights reserved.
