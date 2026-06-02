@@ -35,3 +35,10 @@ Dockerfile.aws
 # Ignore environment files
 .env
 .env.example
+
+# Local datasets, logs, and caches (not copied into the image)
+data/
+*.log
+__pycache__/
+*.html
+.codex-temp-cloudrun/

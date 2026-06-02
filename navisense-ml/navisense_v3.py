@@ -4,12 +4,12 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
-import boto3
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from botocore.exceptions import ClientError
+
+import gcs_storage
 
 CLIMATE_BANDS = ["tropical", "subtropical", "temperate", "polar"]
 LATITUDE_HEMISPHERES = ["southern", "northern"]
@@ -634,27 +634,17 @@ class NaviSenseV3:
         self.training_metrics: Dict[str, Any] = {}
 
         self.artifact_path = os.getenv("NAVISENSE_V3_ARTIFACT_PATH", "navisense_v3.pth")
-        self.artifact_bucket = os.getenv("ML_ARTIFACTS_BUCKET") or os.getenv("AWS_S3_BUCKET_NAME")
         self.artifact_key = os.getenv(
             "NAVISENSE_V3_S3_KEY",
             "navisense-ml-artifacts/navisense_v3.pth",
         )
-        self.s3_client = self._build_s3_client()
+        self.artifact_bucket = self._resolve_bucket()
         self.load_artifacts()
 
-    def _build_s3_client(self):
-        if not self.artifact_bucket:
-            return None
-
+    def _resolve_bucket(self):
         try:
-            return boto3.client(
-                "s3",
-                aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-                aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-                region_name=os.getenv("AWS_S3_REGION_NAME", "us-east-1"),
-            )
-        except Exception as error:
-            print(f"Failed to initialize NaviSense V3 artifact client: {error}")
+            return gcs_storage.artifacts_bucket() if gcs_storage.is_available() else None
+        except Exception:
             return None
 
     @staticmethod
@@ -1430,14 +1420,14 @@ class NaviSenseV3:
             with open(self.artifact_path, "wb") as artifact_file:
                 torch.save(checkpoint, artifact_file)
 
-            if self.s3_client and self.artifact_bucket:
+            if self.artifact_bucket:
                 buffer = io.BytesIO()
                 torch.save(checkpoint, buffer)
-                self.s3_client.put_object(
-                    Bucket=self.artifact_bucket,
-                    Key=self.artifact_key,
-                    Body=buffer.getvalue(),
-                    ContentType="application/octet-stream",
+                gcs_storage.upload_bytes(
+                    self.artifact_key,
+                    buffer.getvalue(),
+                    content_type="application/octet-stream",
+                    bucket=self.artifact_bucket,
                 )
         except Exception as error:
             print(f"Failed to save NaviSense V3 artifacts: {error}")
@@ -1446,19 +1436,16 @@ class NaviSenseV3:
         try:
             checkpoint_bytes = None
 
-            if self.s3_client and self.artifact_bucket:
+            if self.artifact_bucket:
                 try:
-                    checkpoint_bytes = self.s3_client.get_object(
-                        Bucket=self.artifact_bucket,
-                        Key=self.artifact_key,
-                    )["Body"].read()
-                    print("NaviSense V3 artifacts loaded from S3")
-                except ClientError as error:
-                    error_code = error.response.get("Error", {}).get("Code")
-                    if error_code not in {"NoSuchKey", "404"}:
-                        print(f"Failed to load NaviSense V3 artifacts from S3: {error}")
+                    checkpoint_bytes = gcs_storage.download_bytes(
+                        self.artifact_key, bucket=self.artifact_bucket
+                    )
+                    print("NaviSense V3 artifacts loaded from GCS")
                 except Exception as error:
-                    print(f"Failed to load NaviSense V3 artifacts from S3: {error}")
+                    msg = str(error)
+                    if not any(token in msg for token in ("404", "Not Found", "No such object")):
+                        print(f"Failed to load NaviSense V3 artifacts from GCS: {error}")
 
             if checkpoint_bytes is None and os.path.exists(self.artifact_path):
                 with open(self.artifact_path, "rb") as artifact_file:

@@ -6,16 +6,11 @@ from PIL import Image
 from pinecone import Pinecone, ServerlessSpec
 import psycopg2
 from dotenv import load_dotenv
-import boto3
 
+import gcs_storage
 from backbone import load_backbone
 
 load_dotenv()
-
-s3_client = boto3.client('s3',
-    aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID'),
-    aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY'),
-    region_name=os.getenv('AWS_S3_REGION_NAME', 'us-east-1'))
 
 pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
 model, processor, device, backbone_info = load_backbone()
@@ -66,12 +61,8 @@ failed = 0
 
 for lat, lng, address, business, image_url in rows:
     try:
-        # Download image from S3
-        bucket = os.getenv('AWS_S3_BUCKET_NAME')
-        key = image_url.replace(f'https://{bucket}.s3.amazonaws.com/', '')
-        
-        response = s3_client.get_object(Bucket=bucket, Key=key)
-        image_bytes = response['Body'].read()
+        # Download image from GCS
+        image_bytes = gcs_storage.download_bytes(image_url)
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         
         # Generate embedding

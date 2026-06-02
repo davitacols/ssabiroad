@@ -2,10 +2,10 @@ import json
 import os
 from typing import Dict, List, Tuple
 
-import boto3
 import numpy as np
-from botocore.exceptions import ClientError
 from sklearn.metrics.pairwise import cosine_similarity
+
+import gcs_storage
 
 class ArchitecturalMatcher:
     """Enhanced multi-view matching for buildings from different angles"""
@@ -21,28 +21,18 @@ class ArchitecturalMatcher:
             'texture_pattern': 0.05
         }
         self.artifact_path = os.getenv("ARCHITECTURAL_FEATURES_PATH", "architectural_features.json")
-        self.artifact_bucket = os.getenv("ML_ARTIFACTS_BUCKET") or os.getenv("AWS_S3_BUCKET_NAME")
         self.artifact_key = os.getenv(
             "ARCHITECTURAL_FEATURES_S3_KEY",
             "navisense-ml-artifacts/architectural_features.json"
         )
-        self.s3_client = self._build_s3_client()
+        self.artifact_bucket = self._resolve_bucket()
 
-    def _build_s3_client(self):
-        if not self.artifact_bucket:
-            return None
-
+    def _resolve_bucket(self):
         try:
-            return boto3.client(
-                "s3",
-                aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-                aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-                region_name=os.getenv("AWS_S3_REGION_NAME", "us-east-1")
-            )
-        except Exception as e:
-            print(f"Failed to initialize architectural artifact S3 client: {e}")
+            return gcs_storage.artifacts_bucket() if gcs_storage.is_available() else None
+        except Exception:
             return None
-        
+
     def extract_features(self, embedding: np.ndarray, metadata: dict) -> Dict:
         """Extract comprehensive architectural features from embedding"""
         return {
@@ -261,12 +251,12 @@ class ArchitecturalMatcher:
             with open(self.artifact_path, 'w') as f:
                 f.write(payload)
 
-            if self.s3_client and self.artifact_bucket:
-                self.s3_client.put_object(
-                    Bucket=self.artifact_bucket,
-                    Key=self.artifact_key,
-                    Body=payload.encode("utf-8"),
-                    ContentType="application/json"
+            if self.artifact_bucket:
+                gcs_storage.upload_bytes(
+                    self.artifact_key,
+                    payload.encode("utf-8"),
+                    content_type="application/json",
+                    bucket=self.artifact_bucket,
                 )
         except Exception as e:
             print(f"Failed to save architectural features: {e}")
@@ -276,20 +266,17 @@ class ArchitecturalMatcher:
         try:
             serializable_features = None
 
-            if self.s3_client and self.artifact_bucket:
+            if self.artifact_bucket:
                 try:
-                    payload = self.s3_client.get_object(
-                        Bucket=self.artifact_bucket,
-                        Key=self.artifact_key
-                    )["Body"].read().decode("utf-8")
+                    payload = gcs_storage.download_bytes(
+                        self.artifact_key, bucket=self.artifact_bucket
+                    ).decode("utf-8")
                     serializable_features = json.loads(payload)
-                    print("Loaded architectural features from S3 artifact")
-                except ClientError as e:
-                    error_code = e.response.get("Error", {}).get("Code")
-                    if error_code not in {"NoSuchKey", "404"}:
-                        print(f"Failed to load architectural features from S3: {e}")
+                    print("Loaded architectural features from GCS artifact")
                 except Exception as e:
-                    print(f"Failed to load architectural features from S3: {e}")
+                    msg = str(e)
+                    if not any(token in msg for token in ("404", "Not Found", "No such object")):
+                        print(f"Failed to load architectural features from GCS: {e}")
 
             if serializable_features is None and os.path.exists(self.artifact_path):
                 with open(self.artifact_path, 'r') as f:

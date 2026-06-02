@@ -88,10 +88,7 @@ function Write-CloudRunEnvFile {
     )
 
     $requiredKeys = @(
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_S3_REGION_NAME",
-        "AWS_S3_BUCKET_NAME",
+        "GCS_BUCKET",
         "PINECONE_API_KEY",
         "PINECONE_INDEX_NAME",
         "POSTGRES_HOST",
@@ -100,7 +97,14 @@ function Write-CloudRunEnvFile {
         "POSTGRES_PASSWORD"
     )
 
+    # Storage auth on Cloud Run uses the runtime service account (ADC) — no key file
+    # in env. GCS_* keys configure buckets/prefixes; *_S3_KEY values are bucket-agnostic
+    # object keys retained for compatibility.
     $optionalKeys = @(
+        "GCS_PROJECT",
+        "ML_ARTIFACTS_BUCKET",
+        "GCS_PUBLIC_OBJECTS",
+        "TRAINING_IMAGE_PREFIX",
         "NAVISENSE_BACKBONE_MODEL",
         "NAVISENSE_EMBEDDING_DIM",
         "NAVISENSE_CLIP_MODEL_NAME",
@@ -108,6 +112,7 @@ function Write-CloudRunEnvFile {
         "GEOLOCATION_MODEL_S3_KEY",
         "NAVISENSE_V3_S3_KEY",
         "ARCHITECTURAL_FEATURES_S3_KEY",
+        "GEOCELLS_S3_KEY",
         "NAVISENSE_V3_SCORE_GATE",
         "NAVISENSE_V3_INFERENCE_TEMPERATURE",
         "NAVISENSE_V3_TEXT_FUSION_WEIGHT"
@@ -190,6 +195,7 @@ if (-not $SkipBuild) {
     Invoke-GCloud -GCloudPath $gcloud -Arguments @(
         "builds", "submit", $SourceDir,
         "--tag", $ImageName,
+        "--timeout", "1800s",
         "--project", $ProjectId
     )
 }

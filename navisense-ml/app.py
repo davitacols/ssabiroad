@@ -8,7 +8,6 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-import boto3
 import numpy as np
 import psycopg2
 import torch
@@ -18,18 +17,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from pinecone import Pinecone, ServerlessSpec
 
+import gcs_storage
 from architectural_matcher import ArchitecturalMatcher
 from backbone import load_backbone
 from enhanced_ocr import EnhancedOCR
 from geolocation_model import GeolocationPredictor
-from navisense_v3 import NaviSenseV3
+from navisense_v3 import NaviSenseV3, haversine_km
+from retrieval_calibration import RetrievalCalibrator
 
 load_dotenv()
-
-s3_client = boto3.client('s3',
-    aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID'),
-    aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY'),
-    region_name=os.getenv('AWS_S3_REGION_NAME', 'us-east-1'))
 
 app = FastAPI(title="Navisense ML API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -92,6 +88,8 @@ geolocation_predictor = GeolocationPredictor(device, embedding_dim=EMBEDDING_DIM
 architectural_matcher = ArchitecturalMatcher()
 enhanced_ocr = EnhancedOCR()
 navisense_v3 = NaviSenseV3(model, processor, device, embedding_dim=EMBEDDING_DIM)
+# Data-driven calibration for the retrieval paths; falls back to heuristics until fitted.
+retrieval_calibrator = RetrievalCalibrator.load()
 CODE_VERSION = "2026-04-01-configurable-backbone"
 TRAINING_IMAGE_PREFIX = os.getenv("TRAINING_IMAGE_PREFIX", "navisense-training/direct")
 TRAINING_SPLIT_SEED = 42
@@ -268,21 +266,6 @@ def infer_file_extension(content_type: Optional[str], filename: Optional[str]) -
 
     return ".jpg"
 
-def resolve_s3_key(image_url: str) -> str:
-    if image_url.startswith('https://'):
-        return image_url.split('.s3.amazonaws.com/')[-1]
-    if image_url.startswith('blog/'):
-        return image_url
-    if image_url.startswith('navisense-training/'):
-        return image_url
-    return f"navisense-training/{image_url}"
-
-def build_s3_url(key: str) -> str:
-    bucket = os.getenv('AWS_S3_BUCKET_NAME')
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET_NAME is not configured")
-    return f"https://{bucket}.s3.amazonaws.com/{key}"
-
 def upload_training_image(
     image_bytes: bytes,
     image_hash: str,
@@ -290,28 +273,13 @@ def upload_training_image(
     filename: Optional[str],
     source: Optional[str]
 ) -> str:
-    bucket = os.getenv('AWS_S3_BUCKET_NAME')
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET_NAME is not configured")
-
     extension = infer_file_extension(content_type, filename)
     source_segment = sanitize_storage_segment(source)
-    s3_key = f"{TRAINING_IMAGE_PREFIX}/{source_segment}/{image_hash[:2]}/{image_hash}{extension}"
-    s3_client.put_object(
-        Bucket=bucket,
-        Key=s3_key,
-        Body=image_bytes,
-        ContentType=content_type or "application/octet-stream"
-    )
-    return build_s3_url(s3_key)
+    key = f"{TRAINING_IMAGE_PREFIX}/{source_segment}/{image_hash[:2]}/{image_hash}{extension}"
+    return gcs_storage.upload_bytes(key, image_bytes, content_type=content_type)
 
-def load_image_from_s3(image_url: str) -> Tuple[bytes, Image.Image]:
-    bucket = os.getenv('AWS_S3_BUCKET_NAME')
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET_NAME is not configured")
-
-    response = s3_client.get_object(Bucket=bucket, Key=resolve_s3_key(image_url))
-    image_bytes = response['Body'].read()
+def load_image_from_storage(image_url: str) -> Tuple[bytes, Image.Image]:
+    image_bytes = gcs_storage.download_bytes(image_url)
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     return image_bytes, image
 
@@ -634,7 +602,7 @@ def prepare_training_examples(
 
     for record in records:
         try:
-            _, image = load_image_from_s3(record["image_url"])
+            _, image = load_image_from_storage(record["image_url"])
             embedding = generate_embedding(image)
             record_copy = dict(record)
             record_copy["embedding"] = embedding
@@ -1017,7 +985,7 @@ async def sync_training(limit: Optional[int] = None):
 
         for record in records:
             try:
-                _, image = load_image_from_s3(record["image_url"])
+                _, image = load_image_from_storage(record["image_url"])
                 embedding = generate_embedding(image)
                 upsert_training_vector(
                     record["image_hash"],
@@ -1056,7 +1024,7 @@ async def sync_recognition_vectors(limit: int = Query(default=200, ge=1, le=5000
 
         for record in records:
             try:
-                _, image = load_image_from_s3(record["image_url"])
+                _, image = load_image_from_storage(record["image_url"])
                 embedding = generate_embedding(image)
                 upsert_training_vector(
                     record["image_hash"],
@@ -1194,14 +1162,35 @@ async def predict_location(
 
                 if unique_arch_matches and top_arch_score >= architectural_gate and architectural_support:
                     best_match = unique_arch_matches[0][0]
+                    best_lat = float(best_match.metadata["latitude"])
+                    best_lng = float(best_match.metadata["longitude"])
 
-                    # Weight-averaged location from the strongest unique architectural matches
-                    top_unique_arch = unique_arch_matches[: min(3, len(unique_arch_matches))]
-                    total_weight = sum(score for _, score in top_unique_arch)
+                    # Cluster the strongest unique matches geographically (same fix as the
+                    # similarity path) so scattered architectural look-alikes can't drag the
+                    # averaged coordinate off into the ocean.
+                    ARCH_CLUSTER_RADIUS_KM = 75.0
+                    arch_cluster = [
+                        (match, score) for match, score in unique_arch_matches[:5]
+                        if haversine_km(best_lat, best_lng, float(match.metadata["latitude"]), float(match.metadata["longitude"])) <= ARCH_CLUSTER_RADIUS_KM
+                    ]
+                    arch_cluster_support = len(arch_cluster)
+                    second_arch_score = float(unique_arch_matches[1][1]) if len(unique_arch_matches) > 1 else 0.0
+                    arch_margin = max(0.0, float(top_arch_score) - second_arch_score)
+                    total_weight = sum(score for _, score in arch_cluster)
 
                     if total_weight > 0:
-                        avg_lat = sum(float(match.metadata["latitude"]) * score for match, score in top_unique_arch) / total_weight
-                        avg_lng = sum(float(match.metadata["longitude"]) * score for match, score in top_unique_arch) / total_weight
+                        avg_lat = sum(float(match.metadata["latitude"]) * score for match, score in arch_cluster) / total_weight
+                        avg_lng = sum(float(match.metadata["longitude"]) * score for match, score in arch_cluster) / total_weight
+
+                        # Calibrate: a high architectural score with no geographic agreement
+                        # (a lonely look-alike) is far less trustworthy than one backed by a
+                        # tight cluster + clear margin. Cap kept at 0.94 (below exact match).
+                        arch_geo_factor = min(1.0, 0.55 + 0.15 * (arch_cluster_support - 1))
+                        arch_margin_factor = min(1.0, 0.8 + arch_margin * 4.0)
+                        heuristic_arch_confidence = float(top_arch_score) * arch_geo_factor * arch_margin_factor
+                        arch_confidence = retrieval_calibrator.confidence(
+                            "architectural", top_arch_score, arch_cluster_support, arch_margin, cap=0.94, heuristic=heuristic_arch_confidence
+                        )
 
                         return {
                             "success": True,
@@ -1212,8 +1201,17 @@ async def predict_location(
                                 "address": best_match.metadata.get("address"),
                                 "businessName": best_match.metadata.get("businessName")
                             },
-                            "confidence": min(float(top_arch_score), 0.94),  # Cap to keep approximate retrieval clearly below exact matches
+                            "confidence": arch_confidence,
+                            "raw_architectural_score": round(float(top_arch_score), 4),
                             "method": "architectural_matching",
+                            "calibration": {
+                                "cluster_support": arch_cluster_support,
+                                "cluster_radius_km": ARCH_CLUSTER_RADIUS_KM,
+                                "margin": round(arch_margin, 4),
+                                "geo_factor": round(arch_geo_factor, 3),
+                                "margin_factor": round(arch_margin_factor, 3),
+                                "model_fitted": retrieval_calibrator.has_model("architectural"),
+                            },
                             "analysis": scene_analysis,
                             "top_geospatial_matches": geospatial_alignment["top_matches"] if geospatial_alignment else [],
                             "geospatial_prior": geospatial_alignment["geospatial_prior"] if geospatial_alignment else None,
@@ -1268,12 +1266,39 @@ async def predict_location(
                     "prior_diagnostics": geospatial_alignment["prior_diagnostics"] if geospatial_alignment else None,
                 }
         
-        # Fallback to basic similarity if available
+        # Fallback to similarity — but CALIBRATE confidence instead of trusting the raw
+        # CLIP cosine score (compressed into ~0.5-0.85 for almost any image, which causes
+        # the overconfidence the paper measured) and average ONLY within the cluster that
+        # agrees with the top match (prevents geographically-scattered averages, e.g. the
+        # mid-Atlantic "0.88 confidence" coordinate seen in production).
         if results.matches and results.matches[0].score >= 0.5:
             top_match = results.matches[0]
-            total_weight = sum(m.score for m in results.matches[:3])
-            avg_lat = sum(float(m.metadata["latitude"]) * m.score for m in results.matches[:3]) / total_weight
-            avg_lng = sum(float(m.metadata["longitude"]) * m.score for m in results.matches[:3]) / total_weight
+            top_score = float(top_match.score)
+            top_lat = float(top_match.metadata["latitude"])
+            top_lng = float(top_match.metadata["longitude"])
+
+            CLUSTER_RADIUS_KM = 75.0
+            similarity_cluster = [
+                m for m in results.matches[:5]
+                if haversine_km(top_lat, top_lng, float(m.metadata["latitude"]), float(m.metadata["longitude"])) <= CLUSTER_RADIUS_KM
+            ]
+            cluster_support = len(similarity_cluster)  # 1 = lonely top match, 5 = strong agreement
+            second_score = float(results.matches[1].score) if len(results.matches) > 1 else 0.0
+            margin = max(0.0, top_score - second_score)
+
+            total_weight = sum(float(m.score) for m in similarity_cluster) or top_score
+            avg_lat = sum(float(m.metadata["latitude"]) * float(m.score) for m in similarity_cluster) / total_weight
+            avg_lng = sum(float(m.metadata["longitude"]) * float(m.score) for m in similarity_cluster) / total_weight
+
+            # Down-weight lonely top matches and tiny margins; cap so similarity reads as a
+            # lead, not a certainty. (First-pass heuristic — tune factors/cap against a
+            # held-out set; this is exactly Phase A "calibrate confidence" in the V3 plan.)
+            geo_factor = min(1.0, 0.45 + 0.18 * (cluster_support - 1))
+            margin_factor = min(1.0, 0.75 + margin * 4.0)
+            heuristic_confidence = top_score * geo_factor * margin_factor
+            calibrated_confidence = retrieval_calibrator.confidence(
+                "similarity", top_score, cluster_support, margin, cap=0.88, heuristic=heuristic_confidence
+            )
             
             return {
                 "success": True,
@@ -1284,8 +1309,17 @@ async def predict_location(
                     "address": top_match.metadata.get("address"),
                     "businessName": top_match.metadata.get("businessName")
                 },
-                "confidence": float(top_match.score),
+                "confidence": calibrated_confidence,
+                "raw_similarity": round(top_score, 4),
                 "method": "similarity",
+                "calibration": {
+                    "cluster_support": cluster_support,
+                    "cluster_radius_km": CLUSTER_RADIUS_KM,
+                    "margin": round(margin, 4),
+                    "geo_factor": round(geo_factor, 3),
+                    "margin_factor": round(margin_factor, 3),
+                    "model_fitted": retrieval_calibrator.has_model("similarity"),
+                },
                 "analysis": scene_analysis,
                 "top_geospatial_matches": geospatial_alignment["top_matches"] if geospatial_alignment else [],
                 "geospatial_prior": geospatial_alignment["geospatial_prior"] if geospatial_alignment else None,
@@ -1712,13 +1746,11 @@ async def retrain_models():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/debug/s3-test")
-def test_s3_access():
+@app.get("/debug/gcs-test")
+def test_gcs_access():
     try:
-        bucket = os.getenv('AWS_S3_BUCKET_NAME')
-        # List first 5 objects in bucket
-        response = s3_client.list_objects_v2(Bucket=bucket, MaxKeys=5)
-        objects = [obj['Key'] for obj in response.get('Contents', [])]
+        bucket = gcs_storage.default_bucket()
+        objects = gcs_storage.list_keys(prefix=TRAINING_IMAGE_PREFIX, bucket=bucket, limit=5)
         return {"success": True, "bucket": bucket, "sample_objects": objects}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -1844,7 +1876,13 @@ def get_model_info():
                 "status": "loaded"
             },
             "geolocation_predictor": {
-                "architecture": "3-layer MLP with confidence estimation",
+                "architecture": (
+                    "shared MLP trunk + geocell classifier with in-cell residual"
+                    if geolocation_predictor.mode == "geocell"
+                    else "shared MLP trunk + spherical (x,y,z) regression head"
+                ),
+                "mode": geolocation_predictor.mode,
+                "num_cells": geolocation_predictor.num_cells,
                 "input_dim": EMBEDDING_DIM,
                 "output": "latitude, longitude, confidence",
                 "confidence_gate": geolocation_predictor.confidence_gate,

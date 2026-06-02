@@ -28,8 +28,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-import boto3
 import psycopg2
+import requests
+from requests.adapters import HTTPAdapter
+
+import gcs_storage
+
+try:
+    from urllib3.util.retry import Retry
+except Exception:  # pragma: no cover
+    Retry = None
 
 try:
     from dotenv import load_dotenv
@@ -59,13 +67,6 @@ load_dotenv(dotenv_path=str(SCRIPT_DIR / ".env"), override=True)
 TRAINING_IMAGE_PREFIX = os.getenv("TRAINING_IMAGE_PREFIX", "navisense-training/direct")
 DEFAULT_PUBLIC_SOURCE_ALLOWLIST = ("hotosm_nigeria", "overpass_seed")
 
-s3_client = boto3.client(
-    "s3",
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-    region_name=os.getenv("AWS_S3_REGION_NAME", "us-east-1"),
-)
-
 
 def normalize_text(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -92,13 +93,6 @@ def infer_file_extension(content_type: Optional[str], filename: Optional[str]) -
     return ".jpg"
 
 
-def build_s3_url(key: str) -> str:
-    bucket = os.getenv("AWS_S3_BUCKET_NAME")
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET_NAME is not configured")
-    return f"https://{bucket}.s3.amazonaws.com/{key}"
-
-
 def upload_training_image(
     image_bytes: bytes,
     image_hash: str,
@@ -106,29 +100,71 @@ def upload_training_image(
     filename: Optional[str],
     source: Optional[str],
 ) -> str:
-    bucket = os.getenv("AWS_S3_BUCKET_NAME")
-    if not bucket:
-        raise RuntimeError("AWS_S3_BUCKET_NAME is not configured")
-
     extension = infer_file_extension(content_type, filename)
     source_segment = sanitize_storage_segment(source)
-    s3_key = f"{TRAINING_IMAGE_PREFIX}/{source_segment}/{image_hash[:2]}/{image_hash}{extension}"
-    s3_client.put_object(
-        Bucket=bucket,
-        Key=s3_key,
-        Body=image_bytes,
-        ContentType=content_type or "application/octet-stream",
-    )
-    return build_s3_url(s3_key)
+    key = f"{TRAINING_IMAGE_PREFIX}/{source_segment}/{image_hash[:2]}/{image_hash}{extension}"
+    return gcs_storage.upload_bytes(key, image_bytes, content_type=content_type)
+
+
+def is_external_image_url(url: Optional[str]) -> bool:
+    """True for an http(s) url that is not already hosted in GCS (so it should be
+    downloaded and re-hosted for a durable training corpus)."""
+    if not url:
+        return False
+    u = url.strip().lower()
+    if not u.startswith(("http://", "https://")):
+        return False
+    return "storage.googleapis.com" not in u
+
+
+_IMAGE_SESSION: Optional[requests.Session] = None
+
+
+def _image_session() -> requests.Session:
+    """Shared keep-alive session. Reusing connections (instead of opening a new socket
+    per image) is what keeps Windows from exhausting ephemeral ports -> WinError 10013
+    when fetching thousands of CDN images."""
+    global _IMAGE_SESSION
+    if _IMAGE_SESSION is None:
+        s = requests.Session()
+        if Retry is not None:
+            retry = Retry(
+                total=4, connect=4, read=3, backoff_factor=0.8,
+                status_forcelist=(429, 500, 502, 503, 504),
+                respect_retry_after_header=True,
+            )
+            adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
+            s.mount("https://", adapter)
+            s.mount("http://", adapter)
+        s.headers.update({"User-Agent": "navisense-importer/1.0"})
+        _IMAGE_SESSION = s
+    return _IMAGE_SESSION
+
+
+def fetch_image_bytes(url: str, timeout: int = 60) -> bytes:
+    resp = _image_session().get(url, timeout=timeout)
+    resp.raise_for_status()
+    return resp.content
+
+
+def guess_content_type_from_url(url: str) -> Optional[str]:
+    return mimetypes.guess_type(url.split("?", 1)[0])[0]
 
 
 def get_db_connection():
+    # TCP keepalives keep a serverless (Neon) connection from being dropped during the
+    # idle gaps between row writes; connect_timeout bounds reconnects.
     return psycopg2.connect(
         host=os.getenv("POSTGRES_HOST"),
         database=os.getenv("POSTGRES_DATABASE", "ssabiroad"),
         user=os.getenv("POSTGRES_USER"),
         password=os.getenv("POSTGRES_PASSWORD"),
         sslmode="require",
+        connect_timeout=15,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
     )
 
 
@@ -442,8 +478,30 @@ class ManifestImporter:
                                     f"line {prepared.record.get('_line_number')}: upload failed for {prepared.image_path.name}: {error}"
                                 )
                                 continue
+                elif (
+                    is_external_image_url(image_url)
+                    and not self.args.dry_run
+                    and not self.args.skip_upload
+                ):
+                    # Re-host external (e.g. Mapillary) images in GCS so the training
+                    # corpus does not depend on a third-party CDN that can expire.
+                    try:
+                        image_bytes = fetch_image_bytes(image_url)
+                        image_hash = hashlib.sha1(image_bytes).hexdigest()
+                        image_url = upload_training_image(
+                            image_bytes=image_bytes,
+                            image_hash=image_hash,
+                            content_type=guess_content_type_from_url(image_url),
+                            filename=None,
+                            source=prepared.source,
+                        )
+                    except Exception as error:
+                        self.stats.upload_failures += 1
+                        self._remember_error(
+                            f"line {prepared.record.get('_line_number')}: external image fetch/upload failed: {error}"
+                        )
+                        continue
 
-                assert image_hash
                 if not image_hash:
                     image_hash = build_record_hash(image_url, prepared.latitude, prepared.longitude)
 
@@ -453,9 +511,10 @@ class ManifestImporter:
 
                 assert cursor is not None
                 assert conn is not None
-                try:
+
+                def _do_upsert(cur):
                     upsert_training_record(
-                        cursor=cursor,
+                        cursor=cur,
                         image_url=image_url,
                         image_hash=image_hash,
                         latitude=prepared.latitude,
@@ -467,10 +526,33 @@ class ManifestImporter:
                         confidence=to_float(prepared.record.get("confidence")) or self.args.default_confidence,
                         user_id=self.args.user_id,
                     )
+
+                try:
+                    _do_upsert(cursor)
                     conn.commit()
                     self.stats.imported_records += 1
+                except (psycopg2.OperationalError, psycopg2.InterfaceError) as error:
+                    # Connection dropped (Neon pooler/auto-suspend). Reconnect and retry once.
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    try:
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        _do_upsert(cursor)
+                        conn.commit()
+                        self.stats.imported_records += 1
+                    except Exception as retry_error:
+                        self.stats.db_failures += 1
+                        self._remember_error(
+                            f"line {prepared.record.get('_line_number')}: db reconnect+import failed: {retry_error}"
+                        )
                 except Exception as error:
-                    conn.rollback()
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     self.stats.db_failures += 1
                     self._remember_error(
                         f"line {prepared.record.get('_line_number')}: db import failed for {prepared.record.get('record_id', 'record')}: {error}"
@@ -629,7 +711,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-upload",
         action="store_true",
-        help="Do not upload local images to S3. Use the local image path as imageUrl when no image_url is present.",
+        help="Do not upload local images to GCS. Use the local image path as imageUrl when no image_url is present.",
     )
     parser.add_argument(
         "--limit",
